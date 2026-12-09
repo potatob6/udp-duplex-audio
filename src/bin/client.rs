@@ -3,18 +3,22 @@
 //! 1. 采集本机麦克风（或 `--input` 指定的采集设备），按 5 ms/包通过 UDP 发给 server；
 //! 2. 接收 server 发来的系统声音，经抖动缓冲后从默认播放设备（或 `--output`）播放；
 //! 3. 只传未压缩 PCM（48 kHz / 立体声 / 16-bit）；
-//! 4. **不写磁盘**：不保存、不缓存、不读配置文件，所有状态只在内存中。
+//! 4. 读取 client.exe 同目录的 `config.cfg`（只读，不存在也不会创建）；
+//! 5. **不写磁盘**：不保存、不缓存、不创建配置文件，所有运行状态只在内存中。
 
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use udp_duplex_audio::audio::PcmRing;
+use udp_duplex_audio::config;
 use udp_duplex_audio::device::{
-    default_device_name, direction_label, init_com, list_devices, peak_dbfs_text, resolve_device,
-    spawn_capture, spawn_render,
+    default_device_name, direction_label, init_com, list_devices, looks_like_virtual_mic,
+    peak_dbfs_text, resolve_device, spawn_capture, spawn_render,
 };
+use udp_duplex_audio::hotkey::{self, Hotkey};
 use udp_duplex_audio::jitter::JitterBuffer;
 use udp_duplex_audio::net;
 use udp_duplex_audio::protocol::{
@@ -26,6 +30,8 @@ use udp_duplex_audio::{log, logerr};
 const DEFAULT_PORT: u16 = 40_000;
 const DEFAULT_BUFFER_MS: u32 = 80;
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_MUTE_MIC: &str = "F9";
+const DEFAULT_MUTE_SPEAKER: &str = "F10";
 const PACKET_INTERVAL: Duration = Duration::from_millis(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -57,11 +63,67 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let server_text = args
-        .server
-        .as_deref()
-        .ok_or("缺少 --server <IP:端口>（使用 --help 查看用法）")?;
-    let server = net::parse_server_addr(server_text, DEFAULT_PORT)?;
+    let config_path = config::default_path();
+    let file_config = match config::load_default() {
+        Ok(Some(parsed)) => {
+            for warning in parsed.warnings {
+                logerr!("config.cfg：{warning}");
+            }
+            if let Ok(path) = &config_path {
+                log!("已读取配置文件：{}", path.display());
+            }
+            Some(parsed.config)
+        }
+        Ok(None) => {
+            if let Ok(path) = &config_path {
+                log!("未找到配置文件 {}（不会创建）", path.display());
+            }
+            None
+        }
+        Err(err) => {
+            logerr!("{err}（按未配置处理，且不会创建文件）");
+            None
+        }
+    };
+    let config_hint = config_path
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "config.cfg".to_string());
+
+    let (server_text, server_source) = if let Some(text) = args.server.as_deref() {
+        (text, "命令行 --server")
+    } else if let Some(text) = file_config.as_ref().and_then(|c| c.ip_port.as_deref()) {
+        (text, "config.cfg 的 ip_port")
+    } else {
+        return Err(format!(
+            "缺少服务器地址。请用 --server <IP:端口>，或在 {config_hint} 中配置 ip_port=...\n\
+             示例：--server 192.168.1.31:41000"
+        ));
+    };
+    let server = net::parse_server_addr(server_text, DEFAULT_PORT)
+        .map_err(|e| format!("{server_source} 无效：{e}"))?;
+
+    let (mic_hotkey, mic_source) = resolve_hotkey(
+        args.mute_mic.as_deref(),
+        file_config.as_ref().and_then(|c| c.mute_mic.as_deref()),
+        DEFAULT_MUTE_MIC,
+        "mute_mic",
+    )?;
+    let (speaker_hotkey, speaker_source) = resolve_hotkey(
+        args.mute_speaker.as_deref(),
+        file_config
+            .as_ref()
+            .and_then(|c| c.mute_speaker.as_deref()),
+        DEFAULT_MUTE_SPEAKER,
+        "mute_speaker",
+    )?;
+    log!(
+        "热键：麦克风屏蔽 = {}（{}），扬声器屏蔽 = {}（{}）",
+        mic_hotkey.display,
+        mic_source,
+        speaker_hotkey.display,
+        speaker_source
+    );
 
     init_com()?;
     let input_name = match args.input.as_deref() {
@@ -72,6 +134,20 @@ fn run() -> Result<(), String> {
         Some("default") | None => default_device_name(wasapi::Direction::Render)?,
         Some(needle) => resolve_device(wasapi::Direction::Render, needle)?,
     };
+
+    if args.input.is_none() && looks_like_virtual_mic(&input_name) {
+        logerr!(
+            "警告：系统默认录音设备是虚拟声卡“{input_name}”。\n\
+             如果这不是你有意选择，请用 --input 指定真实麦克风；否则会把服务器声音\n\
+             再次发回服务器，形成回授/啸叫。"
+        );
+    }
+    if args.output.is_none() && looks_like_virtual_mic(&output_name) {
+        logerr!(
+            "警告：系统默认播放设备是虚拟声卡“{output_name}”。\n\
+             远端声音会被写进虚拟声卡而不是扬声器；请用 --output 指定扬声器。"
+        );
+    }
 
     log!("=== UDP 双向音频 client（未压缩 PCM，不写磁盘） ===");
     log!("麦克风采集设备：{input_name}");
@@ -96,24 +172,35 @@ fn run() -> Result<(), String> {
     log!("开始双向传输：麦克风 → 服务器；服务器系统声音 → 本机播放");
 
     // 麦克风采集 -> 上行环形缓冲 -> 发送线程
+    let hotkeys = hotkey::spawn(mic_hotkey, speaker_hotkey);
     let uplink_ring = Arc::new(Mutex::new(PcmRing::new(MAX_UPLINK_BACKLOG)));
     let uplink_meter = spawn_capture(input_name, false, uplink_ring.clone());
     let send_sock = sock
         .try_clone()
         .map_err(|e| format!("克隆 UDP socket 失败：{e}"))?;
-    spawn_uplink_sender(send_sock, server, session, uplink_ring);
+    spawn_uplink_sender(
+        send_sock,
+        server,
+        session,
+        uplink_ring,
+        hotkeys.mute_mic.clone(),
+    );
 
-    // 下行抖动缓冲 -> 播放
+    // 下行抖动缓冲 -> 播放（静音时仍然消费缓冲，只是不输出声音）
     let jitter = Arc::new(Mutex::new(JitterBuffer::new(
         args.buffer_ms,
         args.max_buffer_ms.max(args.buffer_ms + 100),
     )));
     let jitter_for_render = jitter.clone();
+    let mute_speaker = hotkeys.mute_speaker.clone();
     spawn_render(output_name, move |frames, out| {
         jitter_for_render
             .lock()
             .expect("下行抖动缓冲锁中毒")
             .take(frames, out);
+        if mute_speaker.load(Ordering::Relaxed) {
+            out.fill(0);
+        }
     });
 
     sock.set_read_timeout(Some(Duration::from_millis(200)))
@@ -163,9 +250,33 @@ fn run() -> Result<(), String> {
 
         if args.stats && last_stats.elapsed() >= Duration::from_secs(5) {
             last_stats = Instant::now();
-            print_stats(&jitter, last_server_seen.elapsed(), &uplink_meter);
+            print_stats(
+                &jitter,
+                last_server_seen.elapsed(),
+                &uplink_meter,
+                &hotkeys.mute_mic,
+                &hotkeys.mute_speaker,
+            );
         }
     }
+}
+
+fn resolve_hotkey(
+    cli: Option<&str>,
+    file: Option<&str>,
+    default: &str,
+    key: &str,
+) -> Result<(Hotkey, &'static str), String> {
+    let (text, source) = if let Some(value) = cli {
+        (value, "命令行")
+    } else if let Some(value) = file {
+        (value, "config.cfg")
+    } else {
+        (default, "默认值")
+    };
+    let hotkey = hotkey::parse(text)
+        .map_err(|err| format!("{key} 热键无效（来源：{source}）：{err}"))?;
+    Ok((hotkey, source))
 }
 
 fn handshake(
@@ -213,6 +324,7 @@ fn spawn_uplink_sender(
     server: SocketAddr,
     session: u32,
     ring: Arc<Mutex<PcmRing>>,
+    mute_mic: Arc<AtomicBool>,
 ) {
     let _ = thread::Builder::new()
         .name("udp-audio-uplink".to_string())
@@ -240,6 +352,11 @@ fn spawn_uplink_sender(
                     guard.take(SAMPLES_PER_PACKET, &mut pcm);
                 }
                 pcm.resize(SAMPLES_PER_PACKET, 0);
+                if mute_mic.load(Ordering::Relaxed) {
+                    // 仍然按 5 ms 节奏发包，但内容全是静音；采集数据照常丢弃，
+                    // 避免取消屏蔽后把积压的旧声音一次性发出去。
+                    pcm.fill(0);
+                }
                 encode_audio(session, seq, frame_start, &pcm, &mut packet);
                 if let Err(err) = sock.send_to(&packet, server) {
                     let message = err.to_string();
@@ -268,6 +385,8 @@ fn print_stats(
     jitter: &Arc<Mutex<JitterBuffer>>,
     since_server: Duration,
     meter: &udp_duplex_audio::device::CaptureMeter,
+    mute_mic: &AtomicBool,
+    mute_speaker: &AtomicBool,
 ) {
     let (stats, backlog_ms) = {
         let jb = jitter.lock().expect("下行抖动缓冲锁中毒");
@@ -277,8 +396,18 @@ fn print_stats(
         )
     };
     log!(
-        "[统计] 麦克风 {} | 下行收包 {} 迟到 {} 重复 {} 缺帧 {} 缓冲 {:.0} ms | 距上次收到服务器数据 {:.1} s",
+        "[统计] 麦克风 {}（{}） | 扬声器 {} | 下行收包 {} 迟到 {} 重复 {} 缺帧 {} 缓冲 {:.0} ms | 距上次收到服务器数据 {:.1} s",
         peak_dbfs_text(meter.take_peak()),
+        if mute_mic.load(Ordering::Relaxed) {
+            "发送静音"
+        } else {
+            "发送中"
+        },
+        if mute_speaker.load(Ordering::Relaxed) {
+            "静音"
+        } else {
+            "播放中"
+        },
         stats.received_packets,
         stats.late_packets,
         stats.duplicate_packets,
@@ -313,6 +442,8 @@ struct Args {
     server: Option<String>,
     input: Option<String>,
     output: Option<String>,
+    mute_mic: Option<String>,
+    mute_speaker: Option<String>,
     buffer_ms: u32,
     max_buffer_ms: u32,
     connect_timeout_ms: u64,
@@ -327,6 +458,8 @@ fn parse_args() -> Result<Args, String> {
         server: None,
         input: None,
         output: None,
+        mute_mic: None,
+        mute_speaker: None,
         buffer_ms: DEFAULT_BUFFER_MS,
         max_buffer_ms: 500,
         connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
@@ -346,6 +479,13 @@ fn parse_args() -> Result<Args, String> {
             }
             "--output" => {
                 args.output = Some(it.next().ok_or("--output 需要一个设备名子串")?);
+            }
+            "--mute-mic" => {
+                args.mute_mic = Some(it.next().ok_or("--mute-mic 需要一个热键，例如 F9")?);
+            }
+            "--mute-speaker" => {
+                args.mute_speaker =
+                    Some(it.next().ok_or("--mute-speaker 需要一个热键，例如 F10")?);
             }
             "--buffer-ms" => {
                 let value = it.next().ok_or("--buffer-ms 需要一个毫秒数")?;
@@ -392,12 +532,14 @@ fn print_help() {
     println!(
         r#"udp-duplex-audio client {}
 
-用法：client --server <IP[:端口]> [选项]
+用法：client [--server <IP[:端口]>] [选项]
 
 选项：
-  --server <地址>        服务器地址，端口默认 {DEFAULT_PORT}，例如 192.168.1.10:40000
+  --server <地址>        服务器地址，端口默认 {DEFAULT_PORT}；也可由 config.cfg 的 ip_port 提供
   --input <名称子串>     麦克风采集设备，默认系统默认录音设备
   --output <名称子串>    远端声音的播放设备，默认系统默认播放设备
+  --mute-mic <热键>      切换屏蔽麦克风发送（仍然发送静音包），默认 {DEFAULT_MUTE_MIC}
+  --mute-speaker <热键>  切换屏蔽扬声器播放（仍然接收音频流），默认 {DEFAULT_MUTE_SPEAKER}
   --buffer-ms <毫秒>     下行抖动缓冲，默认 {DEFAULT_BUFFER_MS}（20..500）
   --max-buffer-ms <毫秒> 下行最大积压，默认 500（100..2000）
   --connect-timeout-ms <毫秒> 握手超时，默认 {DEFAULT_CONNECT_TIMEOUT_MS}
@@ -406,12 +548,22 @@ fn print_help() {
   -h, --help             显示本帮助
   -V, --version          显示版本
 
+配置文件：
+  程序会读取 client.exe 同目录的 config.cfg（只读；不存在也不会创建）：
+    mute_mic=F9
+    mute_speaker=F10
+    ip_port=192.168.1.31:41000
+  优先级：显式命令行参数 > config.cfg。
+  热键未配置时默认 {DEFAULT_MUTE_MIC} / {DEFAULT_MUTE_SPEAKER}；ip_port 必须由
+  命令行 --server 或 config.cfg 提供，否则会报错提示。
+
 说明：
-  客户端不写任何文件（不保存、不缓存、不读配置），只使用内存和网络。
+  客户端不写任何文件（不保存、不缓存、不创建配置），只读取 config.cfg 和网络/音频设备。
 
 示例：
   client --server 192.168.1.10:40000
-  client 192.168.1.10 --input 麦克风 --output 扬声器 --stats"#,
+  client 192.168.1.10 --mute-mic F9 --mute-speaker F10 --stats
+  client --help"#,
         env!("CARGO_PKG_VERSION")
     );
 }

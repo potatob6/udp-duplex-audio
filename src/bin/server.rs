@@ -74,6 +74,11 @@ fn run() -> Result<(), String> {
              设为扬声器，并用 --output 指向虚拟声卡（例如 “CABLE Input”）。",
             output_name
         );
+    } else if args.loopback.is_none() && looks_like_virtual_mic(&loopback_name) {
+        logerr!(
+            "警告：系统默认播放设备是虚拟声卡“{loopback_name}”，系统声音回环会采集到\n\
+             虚拟麦克风的内容。请把默认播放设备设为扬声器，或用 --loopback 指定。"
+        );
     }
 
     let sock = net::bind_udp(args.port).map_err(|e| format!("绑定 UDP 0.0.0.0:{} 失败：{e}", args.port))?;

@@ -97,6 +97,7 @@ name = "udp-duplex-audio"
 version = "0.1.0"
 dependencies = [
  "wasapi",
+ "windows",
 ]
 
 [[package]]
