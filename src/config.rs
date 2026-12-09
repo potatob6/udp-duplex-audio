@@ -21,6 +21,8 @@ pub struct FileConfig {
     pub mute_mic: Option<String>,
     pub mute_speaker: Option<String>,
     pub ip_port: Option<String>,
+    pub mute_sound: Option<String>,
+    pub unmute_sound: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -101,6 +103,20 @@ pub fn parse(text: &str) -> ParsedConfig {
                 line_no,
                 &mut parsed.warnings,
             ),
+            "mute_sound" => set_once(
+                &mut parsed.config.mute_sound,
+                value,
+                "mute_sound",
+                line_no,
+                &mut parsed.warnings,
+            ),
+            "unmute_sound" => set_once(
+                &mut parsed.config.unmute_sound,
+                value,
+                "unmute_sound",
+                line_no,
+                &mut parsed.warnings,
+            ),
             other => parsed
                 .warnings
                 .push(format!("第 {} 行未知配置项 {other}，已忽略", line_no + 1)),
@@ -135,12 +151,22 @@ mod tests {
             "# 注释\n\
              mute_mic=F9\n\
              MUTE_SPEAKER = F10 \n\
-             ip_port=192.168.1.31:41000\n",
+             ip_port=192.168.1.31:41000\n\
+             mute_sound=sound_muted.wav\n\
+             unmute_sound=sound_resumed.wav\n",
         );
         assert!(parsed.warnings.is_empty());
         assert_eq!(parsed.config.mute_mic.as_deref(), Some("F9"));
         assert_eq!(parsed.config.mute_speaker.as_deref(), Some("F10"));
         assert_eq!(parsed.config.ip_port.as_deref(), Some("192.168.1.31:41000"));
+        assert_eq!(
+            parsed.config.mute_sound.as_deref(),
+            Some("sound_muted.wav")
+        );
+        assert_eq!(
+            parsed.config.unmute_sound.as_deref(),
+            Some("sound_resumed.wav")
+        );
     }
 
     #[test]

@@ -155,7 +155,11 @@ fn key_to_vk(name: &str) -> Option<u32> {
 /// 注册两个全局热键并返回可被音频线程读取的开关。
 ///
 /// 注册失败（例如热键已被别的程序占用）只打印警告，不影响音频传输。
-pub fn spawn(mute_mic_key: Hotkey, mute_speaker_key: Hotkey) -> GlobalHotkeys {
+/// `on_mic_toggle` 在每次麦克风屏蔽状态变化后调用（true=已屏蔽）。
+pub fn spawn<F>(mute_mic_key: Hotkey, mute_speaker_key: Hotkey, on_mic_toggle: F) -> GlobalHotkeys
+where
+    F: Fn(bool) + Send + 'static,
+{
     let mute_mic = Arc::new(AtomicBool::new(false));
     let mute_speaker = Arc::new(AtomicBool::new(false));
     let mic_for_thread = mute_mic.clone();
@@ -164,7 +168,13 @@ pub fn spawn(mute_mic_key: Hotkey, mute_speaker_key: Hotkey) -> GlobalHotkeys {
     let result = thread::Builder::new()
         .name("global-hotkeys".to_string())
         .spawn(move || {
-            run_hotkey_loop(mute_mic_key, mute_speaker_key, mic_for_thread, speaker_for_thread)
+            run_hotkey_loop(
+                mute_mic_key,
+                mute_speaker_key,
+                mic_for_thread,
+                speaker_for_thread,
+                on_mic_toggle,
+            )
         });
     if let Err(err) = result {
         logerr!("无法启动全局热键线程：{err}");
@@ -176,12 +186,15 @@ pub fn spawn(mute_mic_key: Hotkey, mute_speaker_key: Hotkey) -> GlobalHotkeys {
     }
 }
 
-fn run_hotkey_loop(
+fn run_hotkey_loop<F>(
     mic_key: Hotkey,
     speaker_key: Hotkey,
     mute_mic: Arc<AtomicBool>,
     mute_speaker: Arc<AtomicBool>,
-) {
+    on_mic_toggle: F,
+) where
+    F: Fn(bool),
+{
     // 先强制创建本线程的消息队列。RegisterHotKey(hwnd=NULL) 依赖该队列投递
     // WM_HOTKEY；如果等到 GetMessageW 才创建，可能收不到消息。
     let mut msg = MSG::default();
@@ -249,6 +262,7 @@ fn run_hotkey_loop(
                 ID_MUTE_MIC if mic_ok => {
                     let muted = !mute_mic.load(Ordering::Relaxed);
                     mute_mic.store(muted, Ordering::Relaxed);
+                    on_mic_toggle(muted);
                     if muted {
                         log!("麦克风发送：已屏蔽（继续发送静音包）");
                     } else {

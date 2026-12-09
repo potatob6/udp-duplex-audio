@@ -12,6 +12,7 @@ const CLIENT_SOURCES: &[(&str, &str)] = &[
     ("src/hotkey.rs", include_str!("../src/hotkey.rs")),
     ("src/jitter.rs", include_str!("../src/jitter.rs")),
     ("src/net.rs", include_str!("../src/net.rs")),
+    ("src/prompt.rs", include_str!("../src/prompt.rs")),
     ("src/protocol.rs", include_str!("../src/protocol.rs")),
 ];
 

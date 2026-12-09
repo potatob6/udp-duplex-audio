@@ -15,7 +15,7 @@ Windows 上的**双向 UDP 音频传输**小工具，两端都只传**未压缩 
   麦克风，写入虚拟声卡的播放端（默认自动找 VB-Cable 的 “CABLE Input”）。
 - **client**：采集本机麦克风发给 server；接收 server 的系统声音并播放。
 - **client 不写磁盘**：不保存、不缓存、不创建文件；只读取 exe 同目录的
-  `config.cfg`（不存在也不创建），所有运行状态只在内存和网络中。
+  `config.cfg` 和可选提示音 WAV（不存在也不创建），所有运行状态只在内存和网络中。
 
 > 需要先安装虚拟声卡（推荐 [VB-Cable](https://vb-audio.com/Cable/)），它不是本程序
 > 能代替的：Windows 要求有一个“麦克风设备”供其它软件选择，只有驱动级虚拟声卡才能
@@ -34,8 +34,11 @@ Windows 上的**双向 UDP 音频传输**小工具，两端都只传**未压缩 
   为 16/24/32-bit 整数或 32-bit 浮点时都会转换。**这不属于压缩**。
 - client 支持全局热键：默认 `F9` 屏蔽麦克风发送（继续发送静音包），`F10` 屏蔽扬声器
   播放（仍然接收音频流）；可用 `config.cfg` 或命令行改写。
+- 屏蔽/恢复麦克风时可播放本地提示音：自动使用本机 TeamSpeak 3 女声
+  `sound_muted.wav` / `sound_resumed.wav`（只读，不随本项目分发），找不到时使用内置提示音。
 - client 读取 **client.exe 同目录**的 `config.cfg`（`mute_mic` / `mute_speaker` /
-  `ip_port`），优先级为命令行 > config.cfg；文件不存在也不会创建。
+  `ip_port`，以及可选的 `mute_sound` / `unmute_sound`），优先级为命令行 > config.cfg；
+  文件不存在也不会创建。
 - 同一时刻只服务一个客户端；新的握手会切换到新客户端。
 - 没有加密、没有身份认证、没有 NAT 穿透；只建议在可信局域网使用，公网需自行
   VPN/端口映射并注意风险。
@@ -146,6 +149,10 @@ mute_speaker=F10
 
 # 服务器地址（端口默认 40000）
 ip_port=192.168.1.31:41000
+
+# 可选：自定义麦克风屏蔽/恢复提示音（相对路径按 exe 所在目录解析）
+# mute_sound=sound_muted.wav
+# unmute_sound=sound_resumed.wav
 ```
 
 - 键名不区分大小写，空行和 `#` / `;` 注释行忽略；值两端可带引号。
@@ -156,7 +163,25 @@ ip_port=192.168.1.31:41000
   `Space`、`Tab`、`Enter`、`Esc`、方向键等常用键名，例如 `Ctrl+Alt+M`。
 - 热键是 Windows 全局热键；注册失败（被其它程序占用）只打印警告，不影响音频传输。
 
-对应的命令行参数：`--mute-mic <热键>`、`--mute-speaker <热键>`、`--server <地址>`。
+对应的命令行参数：`--mute-mic <热键>`、`--mute-speaker <热键>`、`--server <地址>`、
+`--mute-sound <WAV>`、`--unmute-sound <WAV>`。
+
+### 麦克风提示音
+
+按 F9 屏蔽/恢复麦克风时，client 会在**本机播放**一段提示音（不会发送到服务器）：
+
+1. 命令行 `--mute-sound` / `--unmute-sound` 指定的 WAV；
+2. `config.cfg` 的 `mute_sound` / `unmute_sound`；
+3. 本机 TeamSpeak 3 女声包（只读使用，不随本项目分发）：
+   - `C:\Program Files\TeamSpeak 3 Client\sound\default_female\sound_muted.wav`
+   - `...\sound_resumed.wav`
+   - 也兼容 `default` / `default_speech` 包，以及 `%APPDATA%\TS3Client\sound`；
+4. 以上都没有时，使用程序内置的两段短提示音（降调=静音，升调=恢复）。
+
+提示音只支持 PCM/浮点 WAV（TS3 的 WAV 是 16-bit PCM，可直接使用）。提示音会和远端
+声音混在一起从同一个播放设备输出；如果同时开启了扬声器屏蔽，提示音也会一起静音。
+TS3 的音频文件版权归 TeamSpeak Systems，本项目**不打包、不复制**它们，只在本机已安装
+TS3 时读取；你也可以把两个 WAV 放到 client.exe 同目录，或通过参数指定路径。
 
 ### 参数
 
@@ -180,6 +205,8 @@ client：
 | `--output <子串>` | 系统默认播放设备 | 远端声音播放设备 |
 | `--mute-mic <热键>` | config.cfg / `F9` | 切换屏蔽麦克风发送（继续发静音包） |
 | `--mute-speaker <热键>` | config.cfg / `F10` | 切换屏蔽扬声器播放（仍然接收音频） |
+| `--mute-sound <WAV>` | 自动找 TS3 女声/内置 | 屏蔽麦克风提示音文件 |
+| `--unmute-sound <WAV>` | 自动找 TS3 女声/内置 | 恢复麦克风提示音文件 |
 | `--buffer-ms <毫秒>` | 80 | 下行抖动缓冲，20..500 |
 | `--max-buffer-ms <毫秒>` | 500 | 下行最大积压，超过就丢旧数据，100..2000 |
 | `--connect-timeout-ms <毫秒>` | 5000 | 握手超时，500..60000 |
@@ -205,8 +232,8 @@ client：
 
 client 的代码路径中没有任何写文件操作：
 
-- 只**读取** client.exe 同目录的 `config.cfg`；文件不存在时直接使用命令行/默认值，
-  **不会创建** `config.cfg`，也不会创建日志、缓存或录音文件；
+- 只**读取** client.exe 同目录的 `config.cfg` 和提示音 WAV；文件不存在时直接使用
+  命令行/默认值，**不会创建** `config.cfg`，也不会创建日志、缓存或录音文件；
 - 不写日志文件、不写录音文件、不写缓存；
 - 所有音频/抖动/会话状态都在内存里。
 
@@ -269,6 +296,7 @@ cargo test
 - 抖动缓冲：预缓冲、乱序、重复、丢包补静音、迟到丢弃、积压裁剪、重置；
 - PCM 转换：i16/i24/i32/f32、单声道/立体声、44.1k ↔ 48k 重采样、播放帧数精确性；
 - `config.cfg`：键值解析、注释/引号、重复键、文件不存在时返回空且不创建文件；
+- 提示音：PCM/浮点 WAV 解码、44.1k→48k 重采样、提示音混音与结束；
 - 热键解析：功能键、修饰键组合、非法格式拒绝；
 - 真实本机 UDP 环回：握手 + 50 包音频 → 解析 → 抖动缓冲 → 帧序逐帧校验；
 - `client_no_disk`：静态检查 client 只读取配置，不含任何写文件/创建目录 API。
@@ -277,6 +305,7 @@ cargo test
 统计到约 -21 dBFS；44.1 kHz 麦克风经重采样后上行，双向各 200 包/秒、抖动缓冲 60/80 ms
 下 20 秒内无丢包、无迟到；并验证了 server 重启后客户端能自动重建下行缓冲、恢复播放。
 虚拟麦克风链路用 `CABLE Output` 采集电平验证：屏蔽麦克风后电平变为静音，恢复后重新出现。
+麦克风提示音也通过客户端播放设备的回环采集验证：屏蔽/恢复时各出现一次约 -14 dBFS 的提示音。
 
 ## 常见问题
 
@@ -326,6 +355,7 @@ src/
   audio.rs      PCM 格式、重采样、环形缓冲
   config.rs     只读 config.cfg 解析
   hotkey.rs     全局热键注册与消息循环
+  prompt.rs     麦克风提示音（WAV/TS3/内置）
   device.rs     WASAPI 枚举、采集/播放线程
   net.rs        UDP socket、地址解析
   bin/server.rs server 主程序

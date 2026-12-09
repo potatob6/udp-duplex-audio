@@ -7,6 +7,7 @@
 //! 5. **不写磁盘**：不保存、不缓存、不创建配置文件，所有运行状态只在内存中。
 
 use std::net::{SocketAddr, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -21,6 +22,7 @@ use udp_duplex_audio::device::{
 use udp_duplex_audio::hotkey::{self, Hotkey};
 use udp_duplex_audio::jitter::JitterBuffer;
 use udp_duplex_audio::net;
+use udp_duplex_audio::prompt::{self, PromptKind};
 use udp_duplex_audio::protocol::{
     encode_audio, encode_control, new_session_id, parse, Packet, CHANNELS, FRAMES_PER_PACKET,
     KIND_HELLO, MAX_DATAGRAM, SAMPLES_PER_PACKET, SAMPLE_RATE,
@@ -125,6 +127,24 @@ fn run() -> Result<(), String> {
         speaker_source
     );
 
+    let mute_sound_path = resolve_sound_path(
+        args.mute_sound.as_deref(),
+        file_config.as_ref().and_then(|c| c.mute_sound.as_deref()),
+    );
+    let unmute_sound_path = resolve_sound_path(
+        args.unmute_sound.as_deref(),
+        file_config
+            .as_ref()
+            .and_then(|c| c.unmute_sound.as_deref()),
+    );
+    let loaded_prompts = prompt::load(mute_sound_path.as_deref(), unmute_sound_path.as_deref())?;
+    log!(
+        "麦克风提示音：静音 = {}；恢复 = {}",
+        loaded_prompts.mute_source,
+        loaded_prompts.unmute_source
+    );
+    let prompt_player = Arc::new(Mutex::new(loaded_prompts.player));
+
     init_com()?;
     let input_name = match args.input.as_deref() {
         Some("default") | None => default_device_name(wasapi::Direction::Capture)?,
@@ -172,7 +192,16 @@ fn run() -> Result<(), String> {
     log!("开始双向传输：麦克风 → 服务器；服务器系统声音 → 本机播放");
 
     // 麦克风采集 -> 上行环形缓冲 -> 发送线程
-    let hotkeys = hotkey::spawn(mic_hotkey, speaker_hotkey);
+    let prompt_for_hotkey = prompt_player.clone();
+    let hotkeys = hotkey::spawn(mic_hotkey, speaker_hotkey, move |muted| {
+        if let Ok(mut player) = prompt_for_hotkey.lock() {
+            player.trigger(if muted {
+                PromptKind::Mute
+            } else {
+                PromptKind::Unmute
+            });
+        }
+    });
     let uplink_ring = Arc::new(Mutex::new(PcmRing::new(MAX_UPLINK_BACKLOG)));
     let uplink_meter = spawn_capture(input_name, false, uplink_ring.clone());
     let send_sock = sock
@@ -193,11 +222,16 @@ fn run() -> Result<(), String> {
     )));
     let jitter_for_render = jitter.clone();
     let mute_speaker = hotkeys.mute_speaker.clone();
+    let prompt_for_render = prompt_player.clone();
     spawn_render(output_name, move |frames, out| {
         jitter_for_render
             .lock()
             .expect("下行抖动缓冲锁中毒")
             .take(frames, out);
+        prompt_for_render
+            .lock()
+            .expect("提示音锁中毒")
+            .mix(out);
         if mute_speaker.load(Ordering::Relaxed) {
             out.fill(0);
         }
@@ -277,6 +311,22 @@ fn resolve_hotkey(
     let hotkey = hotkey::parse(text)
         .map_err(|err| format!("{key} 热键无效（来源：{source}）：{err}"))?;
     Ok((hotkey, source))
+}
+
+fn resolve_sound_path(cli: Option<&str>, file: Option<&str>) -> Option<PathBuf> {
+    let value = cli.or(file)?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        return Some(path);
+    }
+    // 相对路径按 client.exe 所在目录解析，和 config.cfg 的位置保持一致。
+    config::default_path()
+        .ok()
+        .and_then(|config_path| config_path.parent().map(|dir| dir.join(&path)))
+        .or(Some(path))
 }
 
 fn handshake(
@@ -444,6 +494,8 @@ struct Args {
     output: Option<String>,
     mute_mic: Option<String>,
     mute_speaker: Option<String>,
+    mute_sound: Option<String>,
+    unmute_sound: Option<String>,
     buffer_ms: u32,
     max_buffer_ms: u32,
     connect_timeout_ms: u64,
@@ -460,6 +512,8 @@ fn parse_args() -> Result<Args, String> {
         output: None,
         mute_mic: None,
         mute_speaker: None,
+        mute_sound: None,
+        unmute_sound: None,
         buffer_ms: DEFAULT_BUFFER_MS,
         max_buffer_ms: 500,
         connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
@@ -486,6 +540,14 @@ fn parse_args() -> Result<Args, String> {
             "--mute-speaker" => {
                 args.mute_speaker =
                     Some(it.next().ok_or("--mute-speaker 需要一个热键，例如 F10")?);
+            }
+            "--mute-sound" => {
+                args.mute_sound =
+                    Some(it.next().ok_or("--mute-sound 需要一个 WAV 文件路径")?);
+            }
+            "--unmute-sound" => {
+                args.unmute_sound =
+                    Some(it.next().ok_or("--unmute-sound 需要一个 WAV 文件路径")?);
             }
             "--buffer-ms" => {
                 let value = it.next().ok_or("--buffer-ms 需要一个毫秒数")?;
@@ -540,6 +602,8 @@ fn print_help() {
   --output <名称子串>    远端声音的播放设备，默认系统默认播放设备
   --mute-mic <热键>      切换屏蔽麦克风发送（仍然发送静音包），默认 {DEFAULT_MUTE_MIC}
   --mute-speaker <热键>  切换屏蔽扬声器播放（仍然接收音频流），默认 {DEFAULT_MUTE_SPEAKER}
+  --mute-sound <WAV>     麦克风屏蔽提示音文件（默认自动找 TS3 女声，找不到用内置提示音）
+  --unmute-sound <WAV>   麦克风恢复提示音文件（同上）
   --buffer-ms <毫秒>     下行抖动缓冲，默认 {DEFAULT_BUFFER_MS}（20..500）
   --max-buffer-ms <毫秒> 下行最大积压，默认 500（100..2000）
   --connect-timeout-ms <毫秒> 握手超时，默认 {DEFAULT_CONNECT_TIMEOUT_MS}
@@ -553,12 +617,16 @@ fn print_help() {
     mute_mic=F9
     mute_speaker=F10
     ip_port=192.168.1.31:41000
+    # 可选：自定义提示音（相对路径按 exe 所在目录解析）
+    # mute_sound=sound_muted.wav
+    # unmute_sound=sound_resumed.wav
   优先级：显式命令行参数 > config.cfg。
   热键未配置时默认 {DEFAULT_MUTE_MIC} / {DEFAULT_MUTE_SPEAKER}；ip_port 必须由
   命令行 --server 或 config.cfg 提供，否则会报错提示。
 
 说明：
-  客户端不写任何文件（不保存、不缓存、不创建配置），只读取 config.cfg 和网络/音频设备。
+  客户端不写任何文件（不保存、不缓存、不创建配置），只读取 config.cfg、提示音 WAV
+  和网络/音频设备。提示音只在本地播放，不会发送到服务器。
 
 示例：
   client --server 192.168.1.10:40000

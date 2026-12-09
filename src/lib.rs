@@ -14,6 +14,7 @@ pub mod device;
 pub mod hotkey;
 pub mod jitter;
 pub mod net;
+pub mod prompt;
 pub mod protocol;
 
 pub use protocol::{CHANNELS, FRAMES_PER_PACKET, SAMPLE_RATE};
