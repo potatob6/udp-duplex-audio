@@ -9,6 +9,7 @@
 //! - [`net`]：UDP socket 与地址解析辅助。
 
 pub mod audio;
+pub mod clipboard;
 pub mod config;
 pub mod device;
 pub mod hotkey;

@@ -36,6 +36,8 @@ Windows 上的**双向 UDP 音频传输**小工具，两端都只传**未压缩 
   播放（仍然接收音频流）；可用 `config.cfg` 或命令行改写。
 - 屏蔽/恢复麦克风时可播放本地提示音：自动使用本机 TeamSpeak 3 女声
   `sound_muted.wav` / `sound_resumed.wav`（只读，不随本项目分发），找不到时使用内置提示音。
+- client 剪贴板同步：用 Windows `AddClipboardFormatListener` 事件驱动监听（不轮询比较），
+  把文字和图像剪贴板内容通过 TCP 同步到 server 的剪贴板。
 - client 读取 **client.exe 同目录**的 `config.cfg`（`mute_mic` / `mute_speaker` /
   `ip_port`，以及可选的 `mute_sound` / `unmute_sound`），优先级为命令行 > config.cfg；
   文件不存在也不会创建。
@@ -109,12 +111,14 @@ VoiceMeeter 用户也可以工作：server 会自动匹配 `VoiceMeeter Input` /
 监听 UDP 0.0.0.0:40000；客户端可连接 192.168.1.10:40000
 ```
 
-把 `192.168.1.10:40000` 告诉客户端。若客户端连不上，先放行 Windows 防火墙 UDP 入站：
+把 `192.168.1.10:40000` 告诉客户端。若客户端连不上，先放行 Windows 防火墙 UDP/TCP 入站：
 
 ```powershell
-# 管理员 PowerShell
-netsh advfirewall firewall add rule name="udp-duplex-audio server" ^
+# 管理员 PowerShell：放行 UDP 音频和 TCP 剪贴板（二者使用同一端口号）
+netsh advfirewall firewall add rule name="udp-duplex-audio server UDP" ^
   dir=in action=allow protocol=UDP localport=40000
+netsh advfirewall firewall add rule name="udp-duplex-audio server TCP" ^
+  dir=in action=allow protocol=TCP localport=40000
 ```
 
 ### client（发起连接的一端）
@@ -183,13 +187,34 @@ ip_port=192.168.1.31:41000
 TS3 的音频文件版权归 TeamSpeak Systems，本项目**不打包、不复制**它们，只在本机已安装
 TS3 时读取；你也可以把两个 WAV 放到 client.exe 同目录，或通过参数指定路径。
 
+### 剪贴板同步
+
+client 会把本机剪贴板内容同步到 server（单向 client → server）：
+
+- 监听方式：创建隐藏窗口并调用 `AddClipboardFormatListener`，在
+  `WM_CLIPBOARDUPDATE` 事件里读取当前剪贴板；**由系统事件驱动，不轮询、不做定时比较**。
+- 支持内容：
+  - 文字：`CF_UNICODETEXT`；
+  - 图像：`CF_DIB`，没有时用 `CF_DIBV5`（保留原始 DIB 字节，server 用相同格式写回）。
+- 传输：client 与 server 的 **TCP 端口与 UDP 音频端口相同**（默认 40000），帧带长度和
+  session 校验；图像几百 KB 到几十 MB 也不会被 UDP 分片影响。server 端 TCP 绑定失败时
+  只禁用剪贴板，音频照常工作。
+- 启动时同步一次当前剪贴板，之后只同步变化；同一台机器同时运行 client/server 时，
+  client 用“上次发送内容”去重，避免 server 写剪贴板又触发 client 的无限回环。
+- 限制：文字最大 8 MB，图像最大 64 MB；只支持 Windows 标准文字/DIB 图像格式，
+  纯 `CF_BITMAP` 或文件拖放（`CF_HDROP`）不处理。
+- 安全：没有认证，仅 session 校验，且剪贴板内容不加密；建议只在可信局域网使用，
+  复制密码等敏感内容时请先停止 client。
+
+在 client 复制文字或图片，到 server 上直接 Ctrl+V 即可。
+
 ### 参数
 
 server：
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `--port <端口>` | 40000 | UDP 监听端口 |
+| `--port <端口>` | 40000 | UDP 音频 / TCP 剪贴板监听端口 |
 | `--output <子串>` | 自动找虚拟声卡 | 虚拟麦克风对应的播放设备；`default` 表示系统默认播放设备 |
 | `--loopback <子串>` | 系统默认播放设备 | 采集哪个播放设备的系统声音 |
 | `--buffer-ms <毫秒>` | 60 | 客户端麦克风的抖动缓冲，20..500 |
@@ -234,6 +259,7 @@ client 的代码路径中没有任何写文件操作：
 
 - 只**读取** client.exe 同目录的 `config.cfg` 和提示音 WAV；文件不存在时直接使用
   命令行/默认值，**不会创建** `config.cfg`，也不会创建日志、缓存或录音文件；
+- 剪贴板内容只在内存和 TCP 中处理，不在 client 落盘；
 - 不写日志文件、不写录音文件、不写缓存；
 - 所有音频/抖动/会话状态都在内存里。
 
@@ -298,6 +324,7 @@ cargo test
 - `config.cfg`：键值解析、注释/引号、重复键、文件不存在时返回空且不创建文件；
 - 提示音：PCM/浮点 WAV 解码、44.1k→48k 重采样、提示音混音与结束；
 - 热键解析：功能键、修饰键组合、非法格式拒绝；
+- 剪贴板帧：文字+图像编解码、损坏/空帧拒绝、大小限制；
 - 真实本机 UDP 环回：握手 + 50 包音频 → 解析 → 抖动缓冲 → 帧序逐帧校验；
 - `client_no_disk`：静态检查 client 只读取配置，不含任何写文件/创建目录 API。
 
@@ -306,6 +333,8 @@ cargo test
 下 20 秒内无丢包、无迟到；并验证了 server 重启后客户端能自动重建下行缓冲、恢复播放。
 虚拟麦克风链路用 `CABLE Output` 采集电平验证：屏蔽麦克风后电平变为静音，恢复后重新出现。
 麦克风提示音也通过客户端播放设备的回环采集验证：屏蔽/恢复时各出现一次约 -14 dBFS 的提示音。
+剪贴板同步已在同一台机器上实测：client 复制文字/64×48 图像后，server 剪贴板得到相同内容，
+且没有出现写回环。
 
 ## 常见问题
 
@@ -318,8 +347,8 @@ cargo test
 
 - 先启动 server，再启动 client；
 - 确认 IP、端口、`--server` 写法（IPv6 用 `[::1]:40000`）；
-- 服务器端 Windows 防火墙放行 UDP 入站；
-- 两台机器是否在同一网段/允许 UDP。
+- 服务器端 Windows 防火墙放行 UDP 和 TCP 入站；
+- 两台机器是否在同一网段/允许 UDP 与 TCP。
 
 **client 有声音但对方听不到麦克风**
 
@@ -353,6 +382,7 @@ src/
   protocol.rs   UDP 报文格式、会话号
   jitter.rs     抖动缓冲（重排/丢包/积压）
   audio.rs      PCM 格式、重采样、环形缓冲
+  clipboard.rs  剪贴板监听、TCP 同步、DIB/文字帧
   config.rs     只读 config.cfg 解析
   hotkey.rs     全局热键注册与消息循环
   prompt.rs     麦克风提示音（WAV/TS3/内置）

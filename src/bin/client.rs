@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use udp_duplex_audio::audio::PcmRing;
+use udp_duplex_audio::clipboard;
 use udp_duplex_audio::config;
 use udp_duplex_audio::device::{
     default_device_name, direction_label, init_com, list_devices, looks_like_virtual_mic,
@@ -190,6 +191,7 @@ fn run() -> Result<(), String> {
     )?;
     log!("握手成功（会话 {:08x}）", session);
     log!("开始双向传输：麦克风 → 服务器；服务器系统声音 → 本机播放");
+    clipboard::spawn_client(server, session);
 
     // 麦克风采集 -> 上行环形缓冲 -> 发送线程
     let prompt_for_hotkey = prompt_player.clone();
@@ -627,6 +629,7 @@ fn print_help() {
 说明：
   客户端不写任何文件（不保存、不缓存、不创建配置），只读取 config.cfg、提示音 WAV
   和网络/音频设备。提示音只在本地播放，不会发送到服务器。
+  剪贴板同步：自动把本机复制的文字/图像发送到服务器（事件驱动，仅 client → server）。
 
 示例：
   client --server 192.168.1.10:40000

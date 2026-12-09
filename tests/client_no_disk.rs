@@ -7,6 +7,7 @@ const CLIENT_SOURCES: &[(&str, &str)] = &[
     ("src/bin/client.rs", include_str!("../src/bin/client.rs")),
     ("src/lib.rs", include_str!("../src/lib.rs")),
     ("src/audio.rs", include_str!("../src/audio.rs")),
+    ("src/clipboard.rs", include_str!("../src/clipboard.rs")),
     ("src/config.rs", include_str!("../src/config.rs")),
     ("src/device.rs", include_str!("../src/device.rs")),
     ("src/hotkey.rs", include_str!("../src/hotkey.rs")),

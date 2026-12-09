@@ -7,12 +7,13 @@
 //!
 //! 同一时刻只服务一个客户端；新的 HELLO 会切换到新客户端。
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use udp_duplex_audio::audio::PcmRing;
+use udp_duplex_audio::clipboard;
 use udp_duplex_audio::device::{
     auto_virtual_mic, default_device_name, direction_label, init_com, list_devices,
     looks_like_virtual_mic, peak_dbfs_text, resolve_device, spawn_capture, spawn_render,
@@ -91,6 +92,20 @@ fn run() -> Result<(), String> {
     log!("监听 UDP 0.0.0.0:{}；客户端可连接 {local}:{}", args.port, args.port);
     log!("等待客户端连接（客户端需先启动并指定本机地址）…");
 
+    // 剪贴板同步：TCP 与 UDP 使用同一个端口号。
+    let clipboard_session: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    match TcpListener::bind(("0.0.0.0", args.port)) {
+        Ok(listener) => {
+            let writer = clipboard::spawn_writer();
+            clipboard::spawn_tcp_server(listener, writer, clipboard_session.clone());
+            log!("剪贴板同步监听 TCP 0.0.0.0:{}", args.port);
+        }
+        Err(err) => logerr!(
+            "绑定 TCP 0.0.0.0:{} 失败，剪贴板同步不可用（音频不受影响）：{err}",
+            args.port
+        ),
+    }
+
     // 系统声音 -> 下行环形缓冲 -> 发送线程
     let downlink_ring = Arc::new(Mutex::new(PcmRing::new(MAX_DOWNLINK_BACKLOG)));
     let downlink_meter = spawn_capture(loopback_name, true, downlink_ring.clone());
@@ -150,6 +165,8 @@ fn run() -> Result<(), String> {
                             downlink_ring.lock().expect("下行环形缓冲锁中毒").clear();
                             client = Some(this);
                             *remote.lock().expect("客户端槽锁中毒") = Some(this);
+                            *clipboard_session.lock().expect("剪贴板会话锁中毒") =
+                                Some(header.session);
                             last_client_seen = Instant::now();
                         }
                         let accept = encode_control(KIND_ACCEPT, header.session);
@@ -179,6 +196,7 @@ fn run() -> Result<(), String> {
                             log!("客户端已断开：{src}");
                             client = None;
                             *remote.lock().expect("客户端槽锁中毒") = None;
+                            *clipboard_session.lock().expect("剪贴板会话锁中毒") = None;
                             uplink_jitter.lock().expect("上行抖动缓冲锁中毒").reset();
                             downlink_ring.lock().expect("下行环形缓冲锁中毒").clear();
                         }
@@ -204,6 +222,7 @@ fn run() -> Result<(), String> {
                 log!("客户端 {} 已 10 秒没有任何数据，停止发送并等待重连", r.addr);
                 client = None;
                 *remote.lock().expect("客户端槽锁中毒") = None;
+                *clipboard_session.lock().expect("剪贴板会话锁中毒") = None;
                 uplink_jitter.lock().expect("上行抖动缓冲锁中毒").reset();
                 downlink_ring.lock().expect("下行环形缓冲锁中毒").clear();
             }
@@ -426,6 +445,10 @@ fn print_help() {
 虚拟麦克风：
   安装 VB-Cable 后，本程序默认写入 “CABLE Input”；
   其它软件把麦克风选为 “CABLE Output”。
+
+剪贴板：
+  自动接收 client 复制的文字/图像并写入本机剪贴板；
+  使用 TCP 端口（与 UDP 音频相同，默认 {DEFAULT_PORT}），防火墙需同时放行 UDP/TCP。
 
 示例：
   server --port 40000
