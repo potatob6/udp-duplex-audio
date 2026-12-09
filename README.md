@@ -1,0 +1,297 @@
+# udp-duplex-audio
+
+Windows 上的**双向 UDP 音频传输**小工具，两端都只传**未压缩 PCM**（48 kHz / 立体声 / 16-bit）：
+
+```text
+┌──────────── client ────────────┐            ┌──────────── server ────────────┐
+│ 麦克风 ──采集──► 48k/2/i16 ────┼── UDP ────►│ 抖动缓冲 ──播放──► CABLE Input │
+│                                │            │                                │
+│ 扬声器 ◄─播放── 48k/2/i16 ◄────┼── UDP ◄────│ 系统声音回环采集 ◄── 系统播放设备 │
+└────────────────────────────────┘            └────────────────────────────────┘
+                                                    CABLE Output 可被其他软件当麦克风
+```
+
+- **server**：把本机系统声音（WASAPI loopback）发给客户端播放；同时接收客户端的
+  麦克风，写入虚拟声卡的播放端（默认自动找 VB-Cable 的 “CABLE Input”）。
+- **client**：采集本机麦克风发给 server；接收 server 的系统声音并播放。
+- **client 不写磁盘**：不保存、不缓存、不读配置文件，所有状态只在内存和网络中。
+
+> 需要先安装虚拟声卡（推荐 [VB-Cable](https://vb-audio.com/Cable/)），它不是本程序
+> 能代替的：Windows 要求有一个“麦克风设备”供其它软件选择，只有驱动级虚拟声卡才能
+> 提供这个设备。安装后：server 写 `CABLE Input`，其它软件把麦克风选为 `CABLE Output`。
+
+## 功能与限制
+
+- 传输格式固定：48 kHz、双声道、16-bit 有符号整数（小端交错）；**不压缩、不编码**。
+- 每包 240 帧 = **5 ms**，整包 988 字节，低于常见 MTU，避免 IP 分片。
+- 单向码率约 **1.536 Mbps**，双向合计约 **3.07 Mbps**；适合局域网/有线网络。
+- 接收端有抖动缓冲：默认 server 60 ms、client 80 ms，可命令行调整。
+- `--stats` 会显示麦克风/系统声音的峰值电平（dBFS）和收包统计，便于排查“没声音”。
+- 丢包补静音、重复包丢弃、迟到包丢弃、乱序重排；缓冲积压超限时丢旧数据，避免
+  延迟无限增长。
+- 设备采样率不是 48 kHz 时（例如 44.1 kHz 麦克风）使用线性插值重采样；设备混音格式
+  为 16/24/32-bit 整数或 32-bit 浮点时都会转换。**这不属于压缩**。
+- 同一时刻只服务一个客户端；新的握手会切换到新客户端。
+- 没有加密、没有身份认证、没有 NAT 穿透；只建议在可信局域网使用，公网需自行
+  VPN/端口映射并注意风险。
+- 不做回声消除：client 用外放时，麦克风会拾取到服务器声音，建议戴耳机。
+- 需要 Windows 10/11；音频部分基于 WASAPI 共享模式。
+
+## 构建
+
+要求 Rust 1.85+（项目使用 edition 2024）。
+
+```powershell
+cargo build --release
+# 产物：
+#   target\release\server.exe
+#   target\release\client.exe
+```
+
+没有 MSVC 链接器的机器可以用 GNU target（本工作区已装好 MinGW-w64）：
+
+```powershell
+cargo build --release --target x86_64-pc-windows-gnu
+# 产物：
+#   target\x86_64-pc-windows-gnu\release\server.exe
+#   target\x86_64-pc-windows-gnu\release\client.exe
+```
+
+依赖只有 `wasapi`（及其 Windows 绑定），没有音频编解码库。
+
+## 安装虚拟声卡
+
+1. 安装 [VB-Cable](https://vb-audio.com/Cable/)（免费版即可），按提示重启。
+2. 安装后 Windows 会出现：
+   - 播放设备：`CABLE Input (VB-Audio Virtual Cable)` —— **server 写这里**；
+   - 录音设备：`CABLE Output (VB-Audio Virtual Cable)` —— **其它软件选这里当麦克风**。
+3. 不需要把 `CABLE Input` 设为系统默认播放设备；server 通过 `--output` 精确选择它。
+   如果把它设为默认设备，server 的系统声音回环可能采到自己的虚拟麦克风，产生回声。
+4. VB-Cable 安装器有时会把 `CABLE Input` / `CABLE Output` 设成系统默认设备。建议安装后
+   到“设置 → 系统 → 声音”把默认播放设备改回扬声器、默认录音设备改回真实麦克风，
+   只在需要的软件里单独选择 `CABLE Output`。
+
+VoiceMeeter 用户也可以工作：server 会自动匹配 `VoiceMeeter Input` / `VoiceMeeter VAIO`，
+也可以用 `--output` 指定具体设备。
+
+## 使用
+
+### server（被连接的一端）
+
+```powershell
+# 默认监听 UDP 40000；自动找 CABLE Input；回环采集系统默认播放设备
+.\server.exe
+
+# 常用：指定端口 + 每 5 秒打印统计
+.\server.exe --port 40000 --stats
+
+# 先看看系统里有哪些设备
+.\server.exe --list-devices
+
+# 指定虚拟麦克风输出与系统声音来源
+.\server.exe --output "CABLE Input" --loopback "扬声器"
+
+# 机器上没有虚拟声卡时，先临时输出到默认播放设备（客户端麦克风会从扬声器出来）
+.\server.exe --output default
+```
+
+启动后会打印本机可连接的 IP，例如：
+
+```text
+监听 UDP 0.0.0.0:40000；客户端可连接 192.168.1.10:40000
+```
+
+把 `192.168.1.10:40000` 告诉客户端。若客户端连不上，先放行 Windows 防火墙 UDP 入站：
+
+```powershell
+# 管理员 PowerShell
+netsh advfirewall firewall add rule name="udp-duplex-audio server" ^
+  dir=in action=allow protocol=UDP localport=40000
+```
+
+### client（发起连接的一端）
+
+```powershell
+# 指定服务器；端口可省略（默认 40000）
+.\client.exe --server 192.168.1.10:40000
+
+# 指定麦克风/播放设备，并每 5 秒打印统计
+.\client.exe --server 192.168.1.10:40000 --input "麦克风" --output "扬声器" --stats
+
+# 先看设备列表
+.\client.exe --list-devices
+```
+
+client 启动后先握手（每 250 ms 发一次 HELLO，默认 5 秒超时），成功后开始双向传输。
+运行中每 2 秒发一次心跳 HELLO，服务器会回 ACCEPT；服务器重启后客户端能自动重新接上。
+
+在 Zoom / Discord / 游戏语音里，把**麦克风**选为 `CABLE Output (VB-Audio Virtual Cable)`，
+即可把客户端麦克风送进这些软件。
+
+### 参数
+
+server：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--port <端口>` | 40000 | UDP 监听端口 |
+| `--output <子串>` | 自动找虚拟声卡 | 虚拟麦克风对应的播放设备；`default` 表示系统默认播放设备 |
+| `--loopback <子串>` | 系统默认播放设备 | 采集哪个播放设备的系统声音 |
+| `--buffer-ms <毫秒>` | 60 | 客户端麦克风的抖动缓冲，20..500 |
+| `--stats` | 关 | 每 5 秒打印收发统计 |
+| `--list-devices` | — | 列出活动播放/采集设备后退出 |
+
+client：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--server <地址>` | 必填 | 服务器 `IP[:端口]`，也支持第一个位置参数 |
+| `--input <子串>` | 系统默认录音设备 | 麦克风采集设备 |
+| `--output <子串>` | 系统默认播放设备 | 远端声音播放设备 |
+| `--buffer-ms <毫秒>` | 80 | 下行抖动缓冲，20..500 |
+| `--max-buffer-ms <毫秒>` | 500 | 下行最大积压，超过就丢旧数据，100..2000 |
+| `--connect-timeout-ms <毫秒>` | 5000 | 握手超时，500..60000 |
+| `--stats` | 关 | 每 5 秒打印统计 |
+| `--list-devices` | — | 列出活动播放/采集设备后退出 |
+
+`--input` / `--output` / `--loopback` 都按**名称子串**匹配（不区分大小写），匹配到多个
+会报错并列出候选；写得更具体即可。
+
+## 延迟与调优
+
+典型端到端延迟约 100~150 ms，构成大致为：
+
+- 5 ms 打包；
+- server/client 抖动缓冲（60/80 ms）；
+- 设备共享模式周期（通常 10 ms，回环采集和播放各一次）；
+- 网络（局域网通常 < 5 ms）。
+
+想要更低延迟：减小 `--buffer-ms`（例如 40/50），但 Wi-Fi 抖动大时更容易断音。
+想要更稳：加大到 100/150。UDP 丢包会被补成静音，不会让程序退出。
+
+## 无写盘说明
+
+client 的代码路径中没有任何文件系统调用：
+
+- 不写日志文件、不写录音文件、不写缓存；
+- 不读取 `ip-port.txt` 之类的配置文件，服务器地址只来自命令行；
+- 所有音频/抖动/会话状态都在内存里。
+
+仓库里的 `tests/client_no_disk.rs` 会静态扫描 client 及其依赖模块的源码，禁止
+`std::fs`、`File::`、`OpenOptions`、`tempfile` 等出现，防止以后误加写盘逻辑。
+
+> Windows 自身（DLL 加载、系统日志、DNS 缓存、音频驱动等）可能产生系统级文件访问，
+> 这不属于本程序的行为。client 的代码不打开或创建任何普通数据文件（可执行文件与
+> 系统 DLL 由 Windows 加载器读取）。
+
+## 协议
+
+所有报文共用一个 24 字节头（小端）：
+
+| 偏移 | 长度 | 字段 |
+| --- | --- | --- |
+| 0 | 4 | magic = `RTAU` |
+| 4 | 1 | version = 1 |
+| 5 | 1 | kind：1=HELLO，2=ACCEPT，3=AUDIO，4=BYE |
+| 6 | 2 | flags（保留 0） |
+| 8 | 4 | session（客户端随机会话号） |
+| 12 | 4 | seq（每方向独立递增） |
+| 16 | 8 | frame_start（该包第一帧在 48 kHz 时间轴上的绝对帧号） |
+
+AUDIO 在头后追加 4 字节：`frames: u16` + 保留 `u16`，之后是 `frames * 2` 个
+交错立体声 i16 采样。正常每包 240 帧 → 960 字节 PCM → 整包 988 字节。
+
+- HELLO：client → server，`session` 为本次客户端会话号；每 250 ms 重发直到收到 ACCEPT，
+  之后每 2 秒发一次心跳。
+- ACCEPT：server → client，回显 `session`；server 收到 HELLO 就回，作为心跳应答。
+- AUDIO：双向使用；server 下行用同一 `session`；接收端校验 `session` 和源地址。
+- BYE：预留（正常退出直接关闭进程，不强制发送）。
+
+接收端以 `frame_start` 重排/去重/补静音；`seq` 只用于统计和调试。
+
+## 实现要点
+
+- WASAPI 共享模式，统一按设备**混音格式**打开，然后在内存里转换，不依赖
+  `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`（回环采集下不保证可用）。
+- 系统声音回环：对播放设备调用 `IAudioClient::Initialize(..., Direction::Capture)`，
+  由 wasapi crate 加上 `AUDCLNT_STREAMFLAGS_LOOPBACK`。
+- 采集/播放都在独立线程，事件驱动；设备拔出或音频服务重启时每 2 秒重试，主程序不退出。
+- 发送线程固定 5 ms 节奏；启动时调用 `timeBeginPeriod(1)` 把 Windows 定时器精度从
+  默认约 15.6 ms 提高到 1 ms，避免“睡 15 ms 连发 3 包”。
+- 抖动缓冲用 `BTreeMap<帧号, PCM>`，播放线程按设备节奏取帧；长时间运行由
+  backlog 上限控制延迟，不累积。
+- 44.1 kHz 等非 48 kHz 设备用带相位保持的线性重采样；采集/播放两侧的取帧数量
+  按实际消耗计算，不会每个回调多取固定几帧造成漂移。
+
+## 测试
+
+```powershell
+cargo test
+```
+
+包含：
+
+- 协议编解码、损坏包拒绝、MTU 上限；
+- 抖动缓冲：预缓冲、乱序、重复、丢包补静音、迟到丢弃、积压裁剪、重置；
+- PCM 转换：i16/i24/i32/f32、单声道/立体声、44.1k ↔ 48k 重采样、播放帧数精确性；
+- 真实本机 UDP 环回：握手 + 50 包音频 → 解析 → 抖动缓冲 → 帧序逐帧校验；
+- `client_no_disk`：静态检查 client 代码不含文件系统 API。
+
+另外已用真实 WASAPI 设备做过联调：48 kHz/32-bit 浮点系统回环在播放 440 Hz 测试音时
+统计到约 -21 dBFS；44.1 kHz 麦克风经重采样后上行，双向各 200 包/秒、抖动缓冲 60/80 ms
+下 20 秒内无丢包、无迟到；并验证了 server 重启后客户端能自动重建下行缓冲、恢复播放。
+
+## 常见问题
+
+**server 报“没有找到虚拟麦克风设备”**
+
+安装 VB-Cable，或用 `--output <名称子串>` 指定；`--list-devices` 查看准确名称。
+`--output default` 只能用于临时测试，不会产生虚拟麦克风。
+
+**client 连不上 / 一直提示服务器无响应**
+
+- 先启动 server，再启动 client；
+- 确认 IP、端口、`--server` 写法（IPv6 用 `[::1]:40000`）；
+- 服务器端 Windows 防火墙放行 UDP 入站；
+- 两台机器是否在同一网段/允许 UDP。
+
+**client 有声音但对方听不到麦克风**
+
+- Windows 设置 → 隐私 → 麦克风，允许桌面应用访问；
+- `--list-devices` 确认默认录音设备；用 `--input` 指定；
+- 在语音软件里把麦克风选为 `CABLE Output`；
+- 服务器端 `--stats` 看“上行收包”是否在增长。
+
+**听到自己的回声/啸叫**
+
+- server 的 `--output`（虚拟声卡）不要和 `--loopback`（系统声音来源）是同一个设备；
+- 不要把 `CABLE Input` 设为系统默认播放设备；
+- 关闭 Windows 的“侦听此设备”；
+- client 用外放时，麦克风会拾取扬声器里的服务器声音；戴耳机或使用回声消除软件。
+
+**声音断续**
+
+- Wi-Fi 抖动大时加大 `--buffer-ms`；
+- 确认没有其它程序占满 CPU/网络；
+- 单向 1.5 Mbps，双向约 3 Mbps，检查链路。
+
+**只支持 Windows 吗？**
+
+当前音频层基于 WASAPI，只构建 Windows 版本；协议本身与平台无关。
+
+## 目录
+
+```text
+src/
+  lib.rs        日志、常量、1ms 定时器
+  protocol.rs   UDP 报文格式、会话号
+  jitter.rs     抖动缓冲（重排/丢包/积压）
+  audio.rs      PCM 格式、重采样、环形缓冲
+  device.rs     WASAPI 枚举、采集/播放线程
+  net.rs        UDP socket、地址解析
+  bin/server.rs server 主程序
+  bin/client.rs client 主程序
+tests/
+  udp_roundtrip.rs    本机 UDP 端到端
+  client_no_disk.rs   client 零写盘静态检查
+```
