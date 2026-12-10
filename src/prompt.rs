@@ -76,6 +76,17 @@ impl PromptPlayer {
     }
 }
 
+/// 生成最终播放数据：先处理扬声器屏蔽，再混入提示音。
+///
+/// 提示音是本地操作反馈，**必须放在扬声器静音之后**，这样屏蔽扬声器时
+/// 开关麦克风仍然能听到提示音。
+pub fn apply_to_output(out: &mut [i16], mute_speaker: bool, player: &mut PromptPlayer) {
+    if mute_speaker {
+        out.fill(0);
+    }
+    player.mix(out);
+}
+
 pub struct LoadedPrompts {
     pub player: PromptPlayer,
     pub mute_source: String,
@@ -398,6 +409,26 @@ mod tests {
         let mut out2 = vec![0i16; 4];
         player.mix(&mut out2);
         assert_eq!(out2, vec![0; 4], "提示音播放完应停止混音");
+    }
+
+    #[test]
+    fn prompt_is_audible_even_when_speaker_is_muted() {
+        let mut player = PromptPlayer::new(vec![1000; 4], vec![2000; 4]);
+        player.trigger(PromptKind::Mute);
+        let mut out = vec![5000i16; 4];
+
+        apply_to_output(&mut out, true, &mut player);
+
+        // 远端音频被清零，但提示音仍然被混入。
+        assert_eq!(out, vec![1000, 1000, 1000, 1000]);
+    }
+
+    #[test]
+    fn remote_audio_is_zeroed_when_speaker_muted() {
+        let mut player = PromptPlayer::new(vec![0; 4], vec![0; 4]);
+        let mut out = vec![5000i16; 4];
+        apply_to_output(&mut out, true, &mut player);
+        assert_eq!(out, vec![0; 4]);
     }
 
     #[test]

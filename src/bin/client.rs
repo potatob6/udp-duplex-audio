@@ -230,13 +230,11 @@ fn run() -> Result<(), String> {
             .lock()
             .expect("下行抖动缓冲锁中毒")
             .take(frames, out);
-        prompt_for_render
-            .lock()
-            .expect("提示音锁中毒")
-            .mix(out);
-        if mute_speaker.load(Ordering::Relaxed) {
-            out.fill(0);
-        }
+        // 先处理扬声器屏蔽，再混入提示音：提示音是本地操作反馈，
+        // 即使屏蔽了扬声器，开关麦克风仍然能听到提示音。
+        let mute_speaker = mute_speaker.load(Ordering::Relaxed);
+        let mut player = prompt_for_render.lock().expect("提示音锁中毒");
+        prompt::apply_to_output(out, mute_speaker, &mut player);
     });
 
     sock.set_read_timeout(Some(Duration::from_millis(200)))
@@ -628,7 +626,7 @@ fn print_help() {
 
 说明：
   客户端不写任何文件（不保存、不缓存、不创建配置），只读取 config.cfg、提示音 WAV
-  和网络/音频设备。提示音只在本地播放，不会发送到服务器。
+  和网络/音频设备。提示音只在本地播放，不受扬声器屏蔽影响，也不会发送到服务器。
   剪贴板同步：自动把本机复制的文字/图像发送到服务器（事件驱动，仅 client → server）。
 
 示例：
