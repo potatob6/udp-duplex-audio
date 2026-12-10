@@ -29,7 +29,9 @@ use udp_duplex_audio::{log, logerr};
 
 const DEFAULT_PORT: u16 = 40_000;
 const DEFAULT_BUFFER_MS: u32 = 60;
-const PACKET_INTERVAL: Duration = Duration::from_millis(5);
+const PACKET_INTERVAL: Duration = Duration::from_millis(10);
+/// 每个发送周期连续发 2 个 5 ms 包，减少定时唤醒次数，同时保持 200 包/秒。
+const PACKETS_PER_WAKE: usize = 2;
 /// 下行（系统声音）允许的最大积压：0.5 秒。
 const MAX_DOWNLINK_BACKLOG: usize = SAMPLE_RATE as usize * CHANNELS as usize / 2;
 /// 超过积压时只保留 0.2 秒，控制延迟。
@@ -254,7 +256,7 @@ fn spawn_downlink_sender(
                     ring.lock().expect("下行环形缓冲锁中毒").clear();
                     if let Some(r) = current {
                         log!(
-                            "开始发送系统声音到 {}（会话 {:08x}，5 ms/包）",
+                            "开始发送系统声音到 {}（会话 {:08x}，每 10 ms 发 2 个 5 ms 包）",
                             r.addr,
                             r.session
                         );
@@ -268,13 +270,18 @@ fn spawn_downlink_sender(
                         if guard.len() > MAX_DOWNLINK_BACKLOG {
                             guard.trim_to(KEEP_DOWNLINK);
                         }
-                        guard.take(SAMPLES_PER_PACKET, &mut pcm);
                     }
-                    pcm.resize(SAMPLES_PER_PACKET, 0);
-                    encode_audio(r.session, seq, frame_start, &pcm, &mut packet);
-                    let _ = sock.send_to(&packet, r.addr);
-                    seq = seq.wrapping_add(1);
-                    frame_start = frame_start.saturating_add(FRAMES_PER_PACKET as u64);
+                    for _ in 0..PACKETS_PER_WAKE {
+                        {
+                            let mut guard = ring.lock().expect("下行环形缓冲锁中毒");
+                            guard.take(SAMPLES_PER_PACKET, &mut pcm);
+                        }
+                        pcm.resize(SAMPLES_PER_PACKET, 0);
+                        encode_audio(r.session, seq, frame_start, &pcm, &mut packet);
+                        let _ = sock.send_to(&packet, r.addr);
+                        seq = seq.wrapping_add(1);
+                        frame_start = frame_start.saturating_add(FRAMES_PER_PACKET as u64);
+                    }
                 }
 
                 next += PACKET_INTERVAL;

@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 //! 客户端 client：
 //!
 //! 1. 采集本机麦克风（或 `--input` 指定的采集设备），按 5 ms/包通过 UDP 发给 server；
@@ -6,6 +8,7 @@
 //! 4. 读取 client.exe 同目录的 `config.cfg`（只读，不存在也不会创建）；
 //! 5. **不写磁盘**：不保存、不缓存、不创建配置文件，所有运行状态只在内存中。
 
+use std::fmt::Write as _;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,14 +31,16 @@ use udp_duplex_audio::protocol::{
     encode_audio, encode_control, new_session_id, parse, Packet, CHANNELS, FRAMES_PER_PACKET,
     KIND_HELLO, MAX_DATAGRAM, SAMPLES_PER_PACKET, SAMPLE_RATE,
 };
-use udp_duplex_audio::{log, logerr};
+use udp_duplex_audio::{log, logerr, logging, tray};
 
 const DEFAULT_PORT: u16 = 40_000;
 const DEFAULT_BUFFER_MS: u32 = 80;
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_MUTE_MIC: &str = "F9";
 const DEFAULT_MUTE_SPEAKER: &str = "F10";
-const PACKET_INTERVAL: Duration = Duration::from_millis(5);
+const PACKET_INTERVAL: Duration = Duration::from_millis(10);
+/// 每个发送周期连续发 2 个 5 ms 包，减少定时唤醒次数，同时保持 200 包/秒。
+const PACKETS_PER_WAKE: usize = 2;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 上行麦克风环形缓冲允许的最大积压：0.5 秒。
@@ -44,8 +49,10 @@ const MAX_UPLINK_BACKLOG: usize = SAMPLE_RATE as usize * CHANNELS as usize / 2;
 const KEEP_UPLINK: usize = SAMPLE_RATE as usize * CHANNELS as usize / 5;
 
 fn main() {
+    logging::init(5000);
     if let Err(err) = run() {
         logerr!("{err}");
+        tray::message_box("udp-duplex-audio client 错误", &err, true);
         std::process::exit(1);
     }
 }
@@ -54,15 +61,20 @@ fn run() -> Result<(), String> {
     udp_duplex_audio::begin_high_resolution_timer();
     let args = parse_args()?;
     if args.help {
-        print_help();
+        tray::message_box("udp-duplex-audio client", &help_text(), false);
         return Ok(());
     }
     if args.version {
-        println!("udp-duplex-audio client {}", env!("CARGO_PKG_VERSION"));
+        tray::message_box(
+            "udp-duplex-audio client",
+            &format!("udp-duplex-audio client {}", env!("CARGO_PKG_VERSION")),
+            false,
+        );
         return Ok(());
     }
     if args.list {
-        print_devices()?;
+        let text = devices_text()?;
+        tray::message_box("音频设备", &text, false);
         return Ok(());
     }
 
@@ -192,6 +204,7 @@ fn run() -> Result<(), String> {
     log!("握手成功（会话 {:08x}）", session);
     log!("开始双向传输：麦克风 → 服务器；服务器系统声音 → 本机播放");
     clipboard::spawn_client(server, session);
+    tray::spawn()?;
 
     // 麦克风采集 -> 上行环形缓冲 -> 发送线程
     let prompt_for_hotkey = prompt_player.clone();
@@ -399,26 +412,32 @@ fn spawn_uplink_sender(
                     if guard.len() > MAX_UPLINK_BACKLOG {
                         guard.trim_to(KEEP_UPLINK);
                     }
-                    guard.take(SAMPLES_PER_PACKET, &mut pcm);
                 }
-                pcm.resize(SAMPLES_PER_PACKET, 0);
-                if mute_mic.load(Ordering::Relaxed) {
-                    // 仍然按 5 ms 节奏发包，但内容全是静音；采集数据照常丢弃，
-                    // 避免取消屏蔽后把积压的旧声音一次性发出去。
-                    pcm.fill(0);
-                }
-                encode_audio(session, seq, frame_start, &pcm, &mut packet);
-                if let Err(err) = sock.send_to(&packet, server) {
-                    let message = err.to_string();
-                    if message != last_error {
-                        logerr!("发送麦克风数据失败：{err}");
-                        last_error = message;
+
+                for _ in 0..PACKETS_PER_WAKE {
+                    {
+                        let mut guard = ring.lock().expect("上行环形缓冲锁中毒");
+                        guard.take(SAMPLES_PER_PACKET, &mut pcm);
                     }
-                } else {
-                    last_error.clear();
+                    pcm.resize(SAMPLES_PER_PACKET, 0);
+                    if mute_mic.load(Ordering::Relaxed) {
+                        // 仍然按 5 ms/包发包，但内容全是静音；采集数据照常丢弃，
+                        // 避免取消屏蔽后把积压的旧声音一次性发出去。
+                        pcm.fill(0);
+                    }
+                    encode_audio(session, seq, frame_start, &pcm, &mut packet);
+                    if let Err(err) = sock.send_to(&packet, server) {
+                        let message = err.to_string();
+                        if message != last_error {
+                            logerr!("发送麦克风数据失败：{err}");
+                            last_error = message;
+                        }
+                    } else {
+                        last_error.clear();
+                    }
+                    seq = seq.wrapping_add(1);
+                    frame_start = frame_start.saturating_add(FRAMES_PER_PACKET as u64);
                 }
-                seq = seq.wrapping_add(1);
-                frame_start = frame_start.saturating_add(FRAMES_PER_PACKET as u64);
 
                 next += PACKET_INTERVAL;
                 let now = Instant::now();
@@ -467,25 +486,29 @@ fn print_stats(
     );
 }
 
-fn print_devices() -> Result<(), String> {
+fn devices_text() -> Result<String, String> {
     init_com()?;
+    let mut out = String::new();
     for direction in [wasapi::Direction::Render, wasapi::Direction::Capture] {
-        println!("{}设备：", direction_label(direction));
+        let _ = writeln!(out, "{}设备：", direction_label(direction));
         match list_devices(direction) {
             Ok(devices) if !devices.is_empty() => {
                 for device in devices {
-                    println!(
+                    let _ = writeln!(
+                        out,
                         "  {}{}",
                         device.name,
                         if device.is_default { "（默认）" } else { "" }
                     );
                 }
             }
-            Ok(_) => println!("  （无）"),
-            Err(err) => println!("  （枚举失败：{err}）"),
+            Ok(_) => out.push_str("  （无）\n"),
+            Err(err) => {
+                let _ = writeln!(out, "  （枚举失败：{err}）");
+            }
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 struct Args {
@@ -590,8 +613,8 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
-fn print_help() {
-    println!(
+fn help_text() -> String {
+    format!(
         r#"udp-duplex-audio client {}
 
 用法：client [--server <IP[:端口]>] [选项]
@@ -607,7 +630,7 @@ fn print_help() {
   --buffer-ms <毫秒>     下行抖动缓冲，默认 {DEFAULT_BUFFER_MS}（20..500）
   --max-buffer-ms <毫秒> 下行最大积压，默认 500（100..2000）
   --connect-timeout-ms <毫秒> 握手超时，默认 {DEFAULT_CONNECT_TIMEOUT_MS}
-  --stats                每 5 秒打印一次统计
+  --stats                每 5 秒记录一次统计（在托盘“显示信息”窗口查看）
   --list-devices         列出所有活动音频设备后退出
   -h, --help             显示本帮助
   -V, --version          显示版本
@@ -625,6 +648,7 @@ fn print_help() {
   命令行 --server 或 config.cfg 提供，否则会报错提示。
 
 说明：
+  客户端以系统托盘方式运行，不显示控制台窗口。托盘图标右键可“显示信息”或“退出”。
   客户端不写任何文件（不保存、不缓存、不创建配置），只读取 config.cfg、提示音 WAV
   和网络/音频设备。提示音只在本地播放，不受扬声器屏蔽影响，也不会发送到服务器。
   剪贴板同步：自动把本机复制的文字/图像发送到服务器（事件驱动，仅 client → server）。
@@ -634,5 +658,5 @@ fn print_help() {
   client 192.168.1.10 --mute-mic F9 --mute-speaker F10 --stats
   client --help"#,
         env!("CARGO_PKG_VERSION")
-    );
+    )
 }

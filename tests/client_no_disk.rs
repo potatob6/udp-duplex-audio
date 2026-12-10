@@ -12,9 +12,11 @@ const CLIENT_SOURCES: &[(&str, &str)] = &[
     ("src/device.rs", include_str!("../src/device.rs")),
     ("src/hotkey.rs", include_str!("../src/hotkey.rs")),
     ("src/jitter.rs", include_str!("../src/jitter.rs")),
+    ("src/logging.rs", include_str!("../src/logging.rs")),
     ("src/net.rs", include_str!("../src/net.rs")),
     ("src/prompt.rs", include_str!("../src/prompt.rs")),
     ("src/protocol.rs", include_str!("../src/protocol.rs")),
+    ("src/tray.rs", include_str!("../src/tray.rs")),
 ];
 
 /// 写文件/改文件/创建目录相关的 API；读文件（`read_to_string`、`File::open`）允许。

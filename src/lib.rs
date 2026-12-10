@@ -14,17 +14,20 @@ pub mod config;
 pub mod device;
 pub mod hotkey;
 pub mod jitter;
+pub mod logging;
 pub mod net;
 pub mod prompt;
 pub mod protocol;
+pub mod tray;
 
 pub use protocol::{CHANNELS, FRAMES_PER_PACKET, SAMPLE_RATE};
 
 use std::sync::OnceLock;
 use std::time::Instant;
 
-/// Windows 默认的定时器精度约 15.6 ms，会让 5 ms 的发送节奏变成“睡 15 ms 再连发 3 包”。
-/// 调用一次 `timeBeginPeriod(1)` 把精度提到 1 ms；进程退出时系统会回收该设置。
+/// Windows 默认的定时器精度约 15.6 ms，会让发送节奏变成“睡 15 ms 再连发”。
+/// 提高到 2 ms 已足够 10 ms 一批的发送节奏，同时把系统定时器中断次数减半；
+/// 进程退出时系统会回收该设置。
 #[cfg(windows)]
 pub fn begin_high_resolution_timer() {
     #[link(name = "winmm")]
@@ -33,7 +36,7 @@ pub fn begin_high_resolution_timer() {
     }
     // 失败也没关系，只是节奏会粗一些；不因为计时器精度拒绝启动。
     unsafe {
-        let _ = timeBeginPeriod(1);
+        let _ = timeBeginPeriod(2);
     }
 }
 
@@ -48,18 +51,24 @@ pub fn elapsed_stamp() -> String {
     format!("{:>8.3}s", elapsed.as_secs_f64())
 }
 
-/// 普通日志（stdout）。
+/// 普通日志（未启用内存日志时走 stdout）。
 #[macro_export]
 macro_rules! log {
     ($($arg:tt)*) => {{
-        println!("[{}] {}", $crate::elapsed_stamp(), format!($($arg)*));
+        $crate::logging::emit(
+            false,
+            format!("[{}] {}", $crate::elapsed_stamp(), format!($($arg)*)),
+        );
     }};
 }
 
-/// 错误/警告日志（stderr）。
+/// 错误/警告日志（未启用内存日志时走 stderr）。
 #[macro_export]
 macro_rules! logerr {
     ($($arg:tt)*) => {{
-        eprintln!("[{}] {}", $crate::elapsed_stamp(), format!($($arg)*));
+        $crate::logging::emit(
+            true,
+            format!("[{}] {}", $crate::elapsed_stamp(), format!($($arg)*)),
+        );
     }};
 }

@@ -38,6 +38,8 @@ Windows 上的**双向 UDP 音频传输**小工具，两端都只传**未压缩 
   `sound_muted.wav` / `sound_resumed.wav`（只读，不随本项目分发），找不到时使用内置提示音。
 - client 剪贴板同步：用 Windows `AddClipboardFormatListener` 事件驱动监听（不轮询比较），
   把文字和图像剪贴板内容通过 TCP 同步到 server 的剪贴板。
+- client 以**系统托盘**方式运行：不显示控制台窗口；右键托盘图标可选择“显示信息”
+  （查看完整运行日志）或“退出”（结束整个程序）。
 - client 读取 **client.exe 同目录**的 `config.cfg`（`mute_mic` / `mute_speaker` /
   `ip_port`，以及可选的 `mute_sound` / `unmute_sound`），优先级为命令行 > config.cfg；
   文件不存在也不会创建。
@@ -123,15 +125,17 @@ netsh advfirewall firewall add rule name="udp-duplex-audio server TCP" ^
 
 ### client（发起连接的一端）
 
+client 是 Windows GUI 程序，双击后**不显示控制台窗口**，只出现在系统托盘：
+
+- 右键托盘图标 → **显示信息**：打开只读窗口，显示与原来 CLI 相同的运行日志；
+- 右键托盘图标 → **退出**：删除托盘图标并结束整个 client 进程。
+
 ```powershell
-# 指定服务器；端口可省略（默认 40000）
+# 直接双击或从命令行启动，均不会弹出控制台
 .\client.exe --server 192.168.1.10:40000
 
-# 指定麦克风/播放设备，并每 5 秒打印统计
-.\client.exe --server 192.168.1.10:40000 --input "麦克风" --output "扬声器" --stats
-
-# 先看设备列表
-.\client.exe --list-devices
+# --help / --version / --list-devices 改用对话框显示
+.\client.exe --help
 ```
 
 client 启动后先握手（每 250 ms 发一次 HELLO，默认 5 秒超时），成功后开始双向传输。
@@ -235,7 +239,7 @@ client：
 | `--buffer-ms <毫秒>` | 80 | 下行抖动缓冲，20..500 |
 | `--max-buffer-ms <毫秒>` | 500 | 下行最大积压，超过就丢旧数据，100..2000 |
 | `--connect-timeout-ms <毫秒>` | 5000 | 握手超时，500..60000 |
-| `--stats` | 关 | 每 5 秒打印统计 |
+| `--stats` | 关 | 每 5 秒记录一次统计（在托盘“显示信息”窗口查看） |
 | `--list-devices` | — | 列出活动播放/采集设备后退出 |
 
 `--input` / `--output` / `--loopback` 都按**名称子串**匹配（不区分大小写），匹配到多个
@@ -260,7 +264,8 @@ client 的代码路径中没有任何写文件操作：
 - 只**读取** client.exe 同目录的 `config.cfg` 和提示音 WAV；文件不存在时直接使用
   命令行/默认值，**不会创建** `config.cfg`，也不会创建日志、缓存或录音文件；
 - 剪贴板内容只在内存和 TCP 中处理，不在 client 落盘；
-- 不写日志文件、不写录音文件、不写缓存；
+- 运行日志保存在内存（最多 5000 行），只在托盘的“显示信息”窗口查看，不写日志文件；
+- 不写录音文件、不写缓存；
 - 所有音频/抖动/会话状态都在内存里。
 
 仓库里的 `tests/client_no_disk.rs` 会静态扫描 client 及其依赖模块的源码，禁止
@@ -303,8 +308,9 @@ AUDIO 在头后追加 4 字节：`frames: u16` + 保留 `u16`，之后是 `frame
 - 系统声音回环：对播放设备调用 `IAudioClient::Initialize(..., Direction::Capture)`，
   由 wasapi crate 加上 `AUDCLNT_STREAMFLAGS_LOOPBACK`。
 - 采集/播放都在独立线程，事件驱动；设备拔出或音频服务重启时每 2 秒重试，主程序不退出。
-- 发送线程固定 5 ms 节奏；启动时调用 `timeBeginPeriod(1)` 把 Windows 定时器精度从
-  默认约 15.6 ms 提高到 1 ms，避免“睡 15 ms 连发 3 包”。
+- 发送线程每 10 ms 唤醒一次，连续发 2 个 5 ms 包（仍为 200 包/秒），减少定时唤醒；
+  启动时调用 `timeBeginPeriod(2)` 把 Windows 定时器精度从默认约 15.6 ms 提高到 2 ms，
+  足够 10 ms 的发送节奏，同时把系统定时器中断次数减半。
 - 抖动缓冲用 `BTreeMap<帧号, PCM>`，播放线程按设备节奏取帧；长时间运行由
   backlog 上限控制延迟，不累积。
 - 44.1 kHz 等非 48 kHz 设备用带相位保持的线性重采样；采集/播放两侧的取帧数量
@@ -335,7 +341,8 @@ cargo test
 麦克风提示音也通过客户端播放设备的回环采集验证：屏蔽/恢复时各出现一次约 -14 dBFS 的提示音；
 另有单元测试覆盖“屏蔽扬声器时远端音频清零、但麦克风提示音仍然混入输出”。
 剪贴板同步已在同一台机器上实测：client 复制文字/64×48 图像后，server 剪贴板得到相同内容，
-且没有出现写回环。
+且没有出现写回环。托盘窗口与菜单命令逻辑也验证：隐藏托盘窗口创建成功，“显示信息”能读出完整日志，
+“退出”命令能结束整个 client 进程。
 
 ## 常见问题
 
@@ -379,13 +386,15 @@ cargo test
 
 ```text
 src/
-  lib.rs        日志、常量、1ms 定时器
+  lib.rs        日志、常量、2ms 定时器
   protocol.rs   UDP 报文格式、会话号
   jitter.rs     抖动缓冲（重排/丢包/积压）
   audio.rs      PCM 格式、重采样、环形缓冲
   clipboard.rs  剪贴板监听、TCP 同步、DIB/文字帧
   config.rs     只读 config.cfg 解析
   hotkey.rs     全局热键注册与消息循环
+  logging.rs    内存日志（client 无控制台）
+  tray.rs       系统托盘、右键菜单、信息窗口
   prompt.rs     麦克风提示音（WAV/TS3/内置）
   device.rs     WASAPI 枚举、采集/播放线程
   net.rs        UDP socket、地址解析
