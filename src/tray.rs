@@ -445,7 +445,12 @@ unsafe fn refresh_info(hwnd: HWND) {
         return;
     }
     state.last_text = text.clone();
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // Win32 多行 EDIT 控件需要 CRLF 才会真正换行；日志内部只用 \n。
+    let display = to_edit_text(&text);
+    let wide: Vec<u16> = display
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let _ = unsafe { SetWindowTextW(state.edit, PCWSTR(wide.as_ptr())) };
     let _ = unsafe {
         SendMessageW(
@@ -455,4 +460,43 @@ unsafe fn refresh_info(hwnd: HWND) {
             Some(LPARAM(0)),
         )
     };
+}
+
+/// 把日志里的 LF 统一转成 Win32 EDIT 控件需要的 CRLF，同时避免重复 CR。
+fn to_edit_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.matches('\n').count());
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        match ch {
+            '\r' => {
+                out.push('\r');
+                prev_cr = true;
+            }
+            '\n' => {
+                if !prev_cr {
+                    out.push('\r');
+                }
+                out.push('\n');
+                prev_cr = false;
+            }
+            _ => {
+                out.push(ch);
+                prev_cr = false;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_edit_text;
+
+    #[test]
+    fn edit_text_uses_crlf() {
+        assert_eq!(to_edit_text("a\nb"), "a\r\nb");
+        assert_eq!(to_edit_text("a\r\nb"), "a\r\nb");
+        assert_eq!(to_edit_text("a\rb"), "a\rb");
+        assert_eq!(to_edit_text("a\n\nb\n"), "a\r\n\r\nb\r\n");
+    }
 }
