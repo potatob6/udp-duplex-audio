@@ -16,8 +16,8 @@ use udp_duplex_audio::audio::PcmRing;
 use udp_duplex_audio::clipboard;
 use udp_duplex_audio::device::{
     auto_virtual_mic, default_device_name, direction_label, init_com, list_devices,
-    looks_like_virtual_mic, peak_dbfs_text, resolve_device, spawn_capture, spawn_render,
-    CaptureMeter,
+    looks_like_virtual_mic, peak_dbfs_text, resolve_device, spawn_capture,
+    spawn_capture_following_default, spawn_render, CaptureMeter,
 };
 use udp_duplex_audio::jitter::JitterBuffer;
 use udp_duplex_audio::net;
@@ -69,15 +69,17 @@ fn run() -> Result<(), String> {
     init_com()?;
     let output_name = resolve_output_device(&args)?;
     let loopback_name = resolve_loopback_device(&args)?;
+    let follow_default =
+        args.loopback.is_none() || args.loopback.as_deref() == Some("default");
 
     if output_name.eq_ignore_ascii_case(&loopback_name) {
-        logerr!(
-            "警告：虚拟麦克风输出设备与系统声音回环设备相同（{}）。\n\
-             这会把客户端麦克风再采集回传给客户端，产生回声/啸叫；请把系统默认播放设备\n\
-             设为扬声器，并用 --output 指向虚拟声卡（例如 “CABLE Input”）。",
-            output_name
-        );
-    } else if args.loopback.is_none() && looks_like_virtual_mic(&loopback_name) {
+        return Err(format!(
+            "系统声音回环设备与虚拟麦克风输出相同（{output_name}）。\n\
+             这会把客户端麦克风再采集回传给客户端，产生回授/啸叫。\n\
+             请把 Windows 默认播放设备设为真实扬声器/耳机，或用 --loopback 指定真实播放设备。"
+        ));
+    }
+    if follow_default && looks_like_virtual_mic(&loopback_name) {
         logerr!(
             "警告：系统默认播放设备是虚拟声卡“{loopback_name}”，系统声音回环会采集到\n\
              虚拟麦克风的内容。请把默认播放设备设为扬声器，或用 --loopback 指定。"
@@ -89,7 +91,11 @@ fn run() -> Result<(), String> {
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "<本机 IP>".to_string());
     log!("=== UDP 双向音频 server（未压缩 PCM） ===");
-    log!("系统声音采集设备：{loopback_name}");
+    if follow_default {
+        log!("系统声音采集设备：{loopback_name}（默认播放设备，自动跟随切换）");
+    } else {
+        log!("系统声音采集设备：{loopback_name}");
+    }
     log!("虚拟麦克风输出设备：{output_name}");
     log!("监听 UDP 0.0.0.0:{}；客户端可连接 {local}:{}", args.port, args.port);
     log!("等待客户端连接（客户端需先启动并指定本机地址）…");
@@ -110,7 +116,15 @@ fn run() -> Result<(), String> {
 
     // 系统声音 -> 下行环形缓冲 -> 发送线程
     let downlink_ring = Arc::new(Mutex::new(PcmRing::new(MAX_DOWNLINK_BACKLOG)));
-    let downlink_meter = spawn_capture(loopback_name, true, downlink_ring.clone());
+    let downlink_meter = if follow_default {
+        spawn_capture_following_default(
+            loopback_name.clone(),
+            downlink_ring.clone(),
+            Some(output_name.clone()),
+        )
+    } else {
+        spawn_capture(loopback_name.clone(), true, downlink_ring.clone())
+    };
 
     // 上行抖动缓冲 -> 虚拟麦克风播放
     let uplink_jitter = Arc::new(Mutex::new(JitterBuffer::new(
@@ -442,7 +456,8 @@ fn print_help() {
   --port <端口>          监听 UDP 端口，默认 {DEFAULT_PORT}
   --output <名称子串>    虚拟麦克风的播放设备，默认自动查找 “CABLE Input” 等
                          特殊值 default 表示使用系统默认播放设备
-  --loopback <名称子串>  要采集系统声音的播放设备，默认系统默认播放设备
+  --loopback <名称子串>  要采集系统声音的播放设备；默认跟随 Windows 默认播放设备，
+                         默认设备切换时自动重建采集。指定名称后固定使用该设备
   --buffer-ms <毫秒>     客户端麦克风的抖动缓冲，默认 {DEFAULT_BUFFER_MS}（20..500）
   --stats                每 5 秒打印一次收发统计
   --list-devices         列出所有活动音频设备后退出

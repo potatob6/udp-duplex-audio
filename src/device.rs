@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wasapi::{
     AudioCaptureClient, AudioClient, AudioRenderClient, BufferFlags, DeviceEnumerator, Direction,
@@ -306,24 +306,72 @@ fn open_capture(name: &str, loopback: bool) -> Result<CaptureConn, String> {
 /// 没有数据时发送端会自动补静音，主程序不受影响。
 /// 返回的电平表可用于诊断采集是否真的有声音。
 pub fn spawn_capture(name: String, loopback: bool, sink: Arc<Mutex<PcmRing>>) -> Arc<CaptureMeter> {
+    spawn_capture_with(name, loopback, sink, false, None)
+}
+
+/// 采集默认播放设备的回环，并在 Windows 默认播放设备切换时自动重建采集。
+///
+/// `avoid` 通常是虚拟麦克风输出设备（如 CABLE Input）。如果默认播放设备切换到它，
+/// 继续跟随会把客户端麦克风再采集回传，因此会保留当前设备并记录警告。
+pub fn spawn_capture_following_default(
+    initial: String,
+    sink: Arc<Mutex<PcmRing>>,
+    avoid: Option<String>,
+) -> Arc<CaptureMeter> {
+    spawn_capture_with(initial, true, sink, true, avoid)
+}
+
+fn spawn_capture_with(
+    name: String,
+    loopback: bool,
+    sink: Arc<Mutex<PcmRing>>,
+    follow_default: bool,
+    avoid: Option<String>,
+) -> Arc<CaptureMeter> {
     let meter = Arc::new(CaptureMeter::default());
     let meter_for_thread = meter.clone();
     let _ = thread::Builder::new()
         .name("udp-audio-capture".to_string())
-        .spawn(move || capture_loop(name, loopback, sink, meter_for_thread));
+        .spawn(move || {
+            capture_loop(
+                name,
+                loopback,
+                sink,
+                meter_for_thread,
+                follow_default,
+                avoid,
+            )
+        });
     meter
 }
 
 fn capture_loop(
-    name: String,
+    mut name: String,
     loopback: bool,
     sink: Arc<Mutex<PcmRing>>,
     meter: Arc<CaptureMeter>,
+    follow_default: bool,
+    avoid: Option<String>,
 ) {
     let mut last_error = String::new();
     loop {
-        match capture_once(&name, loopback, &sink, &meter) {
-            Ok(()) => {}
+        match capture_once(
+            &name,
+            loopback,
+            &sink,
+            &meter,
+            follow_default,
+            avoid.as_deref(),
+        ) {
+            Ok(Some(new_name)) => {
+                log!("默认播放设备已切换：{name} -> {new_name}，正在重建系统声音回环采集");
+                name = new_name;
+                sink.lock().expect("采集环形缓冲锁中毒").clear();
+                last_error.clear();
+                // 不等待 2 秒，立即打开新设备。
+                continue;
+            }
+            Ok(None) => return,
             Err(err) => {
                 if err != last_error {
                     logerr!("采集不可用（2 秒后重试）：{err}");
@@ -340,7 +388,26 @@ fn capture_once(
     loopback: bool,
     sink: &Arc<Mutex<PcmRing>>,
     meter: &CaptureMeter,
-) -> Result<(), String> {
+    follow_default: bool,
+    avoid: Option<&str>,
+) -> Result<Option<String>, String> {
+    // 打开设备前先确认默认设备没有变化，避免先打开旧设备再立即重建。
+    if follow_default {
+        if let Ok(current) = default_device_name(Direction::Render) {
+            if !current.eq_ignore_ascii_case(name) {
+                match avoid {
+                    Some(avoid) if current.eq_ignore_ascii_case(avoid) => {
+                        logerr!(
+                            "默认播放设备切换到虚拟麦克风输出“{current}”，\
+                             为避免回授继续使用“{name}”；请把默认播放设备设为扬声器。"
+                        );
+                    }
+                    _ => return Ok(Some(current)),
+                }
+            }
+        }
+    }
+
     let mut conn = open_capture(name, loopback)?;
     log!(
         "已打开{}设备：{}（{} Hz / {} 声道 / {}）",
@@ -353,11 +420,48 @@ fn capture_once(
 
     let mut raw: Vec<u8> = Vec::new();
     let mut net: Vec<i16> = Vec::new();
+    let mut next_default_check = Instant::now() + Duration::from_secs(1);
+    let mut last_avoid_warning: Option<String> = None;
+    let mut last_default_error = String::new();
     loop {
-        match conn.event.wait_for_event(200) {
-            Ok(()) => {}
-            Err(WasapiError::EventTimeout) => continue,
+        let timed_out = match conn.event.wait_for_event(200) {
+            Ok(()) => false,
+            Err(WasapiError::EventTimeout) => true,
             Err(err) => return Err(format!("等待采集事件失败：{err}")),
+        };
+
+        if follow_default && Instant::now() >= next_default_check {
+            next_default_check = Instant::now() + Duration::from_secs(1);
+            match default_device_name(Direction::Render) {
+                Ok(current) if !current.eq_ignore_ascii_case(name) => {
+                    match avoid {
+                        Some(avoid) if current.eq_ignore_ascii_case(avoid) => {
+                            if last_avoid_warning.as_deref() != Some(current.as_str()) {
+                                logerr!(
+                                    "默认播放设备切换到虚拟麦克风输出“{current}”，\
+                                     为避免回授继续使用“{name}”；请把默认播放设备设为扬声器。"
+                                );
+                                last_avoid_warning = Some(current);
+                            }
+                        }
+                        _ => return Ok(Some(current)),
+                    }
+                }
+                Ok(_) => {
+                    last_avoid_warning = None;
+                    last_default_error.clear();
+                }
+                Err(err) => {
+                    if err != last_default_error {
+                        logerr!("检查默认播放设备失败：{err}");
+                        last_default_error = err;
+                    }
+                }
+            }
+        }
+
+        if timed_out {
+            continue;
         }
 
         loop {
