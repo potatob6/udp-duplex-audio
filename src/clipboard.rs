@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
@@ -125,10 +125,13 @@ pub fn spawn_client(server: SocketAddr, session: u32) {
 }
 
 /// 启动 server 端 TCP 监听（与 UDP 音频使用同一个端口号）。
+///
+/// 同一个监听器同时处理剪贴板 `CLIP` 帧和远程热键 `HKEY` 帧。
 pub fn spawn_tcp_server(
     listener: TcpListener,
     tx: mpsc::SyncSender<ClipboardContent>,
     session: Arc<Mutex<Option<u32>>>,
+    hotkey_tx: mpsc::Sender<String>,
 ) {
     let _ = thread::Builder::new()
         .name("clipboard-tcp-accept".to_string())
@@ -138,20 +141,64 @@ pub fn spawn_tcp_server(
                     Ok(stream) => {
                         let tx = tx.clone();
                         let session = session.clone();
+                        let hotkey_tx = hotkey_tx.clone();
                         if let Err(err) = thread::Builder::new()
                             .name("clipboard-conn".to_string())
-                            .spawn(move || handle_connection(stream, tx, session))
+                            .spawn(move || {
+                                handle_any_connection(stream, tx, session, hotkey_tx)
+                            })
                         {
-                            logerr!("无法启动剪贴板连接线程：{err}");
+                            logerr!("无法启动 TCP 连接线程：{err}");
                         }
                     }
                     Err(err) => {
-                        logerr!("剪贴板 TCP 接受连接失败：{err}");
+                        logerr!("TCP 接受连接失败：{err}");
                         thread::sleep(Duration::from_millis(200));
                     }
                 }
             }
         });
+}
+
+fn handle_any_connection(
+    stream: TcpStream,
+    tx: mpsc::SyncSender<ClipboardContent>,
+    session: Arc<Mutex<Option<u32>>>,
+    hotkey_tx: mpsc::Sender<String>,
+) {
+    let peer = stream
+        .peer_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "<未知>".to_string());
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+
+    let mut magic = [0u8; 4];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match stream.peek(&mut magic) {
+            Ok(n) if n >= 4 => break,
+            Ok(0) => {
+                logerr!("TCP 连接在帧头前关闭：{peer}");
+                return;
+            }
+            Ok(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(1)),
+            Ok(_) => {
+                logerr!("TCP 连接帧头不完整，断开 {peer}");
+                return;
+            }
+            Err(err) => {
+                logerr!("读取 TCP 帧头失败（{peer}）：{err}");
+                return;
+            }
+        }
+    }
+
+    if u32::from_le_bytes(magic) == crate::hotkey_net::MAGIC {
+        crate::hotkey_net::handle_connection(stream, session, hotkey_tx);
+    } else {
+        handle_connection(stream, tx, session);
+    }
 }
 
 /// 启动 server 端剪贴板写入线程。只在这个线程写剪贴板，

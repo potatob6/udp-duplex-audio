@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::thread;
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN,
+    RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PeekMessageW, TranslateMessage, MSG, PM_NOREMOVE, WM_HOTKEY,
@@ -292,6 +293,153 @@ fn run_hotkey_loop<F>(
         let _ = UnregisterHotKey(None, ID_MUTE_MIC);
         let _ = UnregisterHotKey(None, ID_MUTE_SPEAKER);
     }
+}
+
+/// 注册一组来自 `hotkeys.txt` 的额外全局热键。
+///
+/// 每个热键触发时调用 `on_trigger`，由 client 负责通过 TCP 发给 server。
+/// 注册失败只记录警告，不影响音频和麦克风热键。
+pub fn spawn_custom<F>(keys: Vec<Hotkey>, on_trigger: F)
+where
+    F: Fn(Hotkey) + Send + 'static,
+{
+    if keys.is_empty() {
+        return;
+    }
+    let result = thread::Builder::new()
+        .name("global-hotkeys-extra".to_string())
+        .spawn(move || run_custom_loop(keys, on_trigger));
+    if let Err(err) = result {
+        logerr!("无法启动额外热键线程：{err}");
+    }
+}
+
+fn run_custom_loop<F>(keys: Vec<Hotkey>, on_trigger: F)
+where
+    F: Fn(Hotkey),
+{
+    let mut msg = MSG::default();
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    }
+
+    let mut registered: Vec<(i32, Hotkey)> = Vec::new();
+    for (index, key) in keys.into_iter().enumerate() {
+        let id = 0x1000 + index as i32;
+        if unsafe {
+            RegisterHotKey(
+                None,
+                id,
+                HOT_KEY_MODIFIERS(key.modifiers),
+                key.vk,
+            )
+        }
+        .is_ok()
+        {
+            log!("远程热键已注册：{}", key.display);
+            registered.push((id, key));
+        } else {
+            logerr!(
+                "远程热键 {} 注册失败（可能被其它程序占用）",
+                key.display
+            );
+        }
+    }
+    if registered.is_empty() {
+        return;
+    }
+
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if ret.0 == -1 {
+            logerr!("远程热键消息循环失败");
+            break;
+        }
+        if ret.0 == 0 {
+            break;
+        }
+        if msg.message == WM_HOTKEY {
+            let id = (msg.wParam.0 & 0xFFFF) as i32;
+            if let Some((_, key)) = registered.iter().find(|(hotkey_id, _)| *hotkey_id == id) {
+                on_trigger(key.clone());
+            }
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    unsafe {
+        for (id, _) in &registered {
+            let _ = UnregisterHotKey(None, *id);
+        }
+    }
+}
+
+/// 在 server 端把热键文本转换为键盘输入，让系统把 `WM_HOTKEY` 递给
+/// 本机注册了该热键的程序。
+///
+/// 这是注入真实键盘事件（SendInput），因此也会作用于当前焦点窗口。
+pub fn inject(text: &str) -> Result<(), String> {
+    let hotkey = parse(text)?;
+    let mut modifiers = Vec::new();
+    if hotkey.modifiers & MOD_CONTROL.0 != 0 {
+        modifiers.push(VK_CONTROL);
+    }
+    if hotkey.modifiers & MOD_ALT.0 != 0 {
+        modifiers.push(VK_MENU);
+    }
+    if hotkey.modifiers & MOD_SHIFT.0 != 0 {
+        modifiers.push(VK_SHIFT);
+    }
+    if hotkey.modifiers & MOD_WIN.0 != 0 {
+        modifiers.push(VK_LWIN);
+    }
+
+    let mut inputs = Vec::with_capacity(modifiers.len() * 2 + 2);
+    for modifier in &modifiers {
+        push_key(&mut inputs, *modifier, false);
+    }
+    push_key(&mut inputs, VIRTUAL_KEY(hotkey.vk as u16), false);
+    push_key(&mut inputs, VIRTUAL_KEY(hotkey.vk as u16), true);
+    for modifier in modifiers.iter().rev() {
+        push_key(&mut inputs, *modifier, true);
+    }
+
+    let sent = unsafe {
+        SendInput(
+            &inputs,
+            std::mem::size_of::<INPUT>() as i32,
+        )
+    };
+    if sent as usize != inputs.len() {
+        return Err(format!(
+            "SendInput 只发送了 {sent}/{} 个键盘事件",
+            inputs.len()
+        ));
+    }
+    Ok(())
+}
+
+fn push_key(inputs: &mut Vec<INPUT>, vk: VIRTUAL_KEY, up: bool) {
+    let mut input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        ..Default::default()
+    };
+    input.Anonymous.ki = KEYBDINPUT {
+        wVk: vk,
+        wScan: 0,
+        dwFlags: if up {
+            KEYEVENTF_KEYUP
+        } else {
+            KEYBD_EVENT_FLAGS(0)
+        },
+        time: 0,
+        dwExtraInfo: 0,
+    };
+    inputs.push(input);
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@
 //! 同一时刻只服务一个客户端；新的 HELLO 会切换到新客户端。
 
 use std::net::{SocketAddr, TcpListener};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ use udp_duplex_audio::device::{
     looks_like_virtual_mic, peak_dbfs_text, resolve_device, spawn_capture,
     spawn_capture_following_default, spawn_render, CaptureMeter,
 };
+use udp_duplex_audio::hotkey;
 use udp_duplex_audio::jitter::JitterBuffer;
 use udp_duplex_audio::net;
 use udp_duplex_audio::protocol::{
@@ -100,16 +101,23 @@ fn run() -> Result<(), String> {
     log!("监听 UDP 0.0.0.0:{}；客户端可连接 {local}:{}", args.port, args.port);
     log!("等待客户端连接（客户端需先启动并指定本机地址）…");
 
-    // 剪贴板同步：TCP 与 UDP 使用同一个端口号。
+    // 剪贴板同步 + 远程热键：TCP 与 UDP 使用同一个端口号。
     let clipboard_session: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
     match TcpListener::bind(("0.0.0.0", args.port)) {
         Ok(listener) => {
             let writer = clipboard::spawn_writer();
-            clipboard::spawn_tcp_server(listener, writer, clipboard_session.clone());
-            log!("剪贴板同步监听 TCP 0.0.0.0:{}", args.port);
+            let (hotkey_tx, hotkey_rx) = mpsc::channel::<String>();
+            clipboard::spawn_tcp_server(
+                listener,
+                writer,
+                clipboard_session.clone(),
+                hotkey_tx,
+            );
+            spawn_hotkey_injector(hotkey_rx);
+            log!("剪贴板/远程热键监听 TCP 0.0.0.0:{}", args.port);
         }
         Err(err) => logerr!(
-            "绑定 TCP 0.0.0.0:{} 失败，剪贴板同步不可用（音频不受影响）：{err}",
+            "绑定 TCP 0.0.0.0:{} 失败，剪贴板同步和远程热键不可用（音频不受影响）：{err}",
             args.port
         ),
     }
@@ -309,6 +317,19 @@ fn spawn_downlink_sender(
         });
 }
 
+fn spawn_hotkey_injector(rx: mpsc::Receiver<String>) {
+    let _ = thread::Builder::new()
+        .name("remote-hotkey-inject".to_string())
+        .spawn(move || {
+            while let Ok(text) = rx.recv() {
+                match hotkey::inject(&text) {
+                    Ok(()) => log!("已向系统注入远程热键：{text}"),
+                    Err(err) => logerr!("注入远程热键“{text}”失败：{err}"),
+                }
+            }
+        });
+}
+
 fn print_stats(
     client: Option<Remote>,
     jitter: &Arc<Mutex<JitterBuffer>>,
@@ -471,6 +492,10 @@ fn print_help() {
 剪贴板：
   自动接收 client 复制的文字/图像并写入本机剪贴板；
   使用 TCP 端口（与 UDP 音频相同，默认 {DEFAULT_PORT}），防火墙需同时放行 UDP/TCP。
+
+远程热键：
+  接收 client 的 hotkeys.txt 触发的热键，通过 SendInput 注入本机系统，
+  本机注册了该热键的程序会收到；同样使用 TCP 端口，UDP 只传音频。
 
 示例：
   server --port 40000

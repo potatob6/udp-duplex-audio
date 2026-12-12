@@ -11,6 +11,7 @@ const CLIENT_SOURCES: &[(&str, &str)] = &[
     ("src/config.rs", include_str!("../src/config.rs")),
     ("src/device.rs", include_str!("../src/device.rs")),
     ("src/hotkey.rs", include_str!("../src/hotkey.rs")),
+    ("src/hotkey_net.rs", include_str!("../src/hotkey_net.rs")),
     ("src/jitter.rs", include_str!("../src/jitter.rs")),
     ("src/logging.rs", include_str!("../src/logging.rs")),
     ("src/net.rs", include_str!("../src/net.rs")),

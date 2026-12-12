@@ -40,6 +40,9 @@ Windows 上的**双向 UDP 音频传输**小工具，两端都只传**未压缩 
   把文字和图像剪贴板内容通过 TCP 同步到 server 的剪贴板。
 - client 以**系统托盘**方式运行：不显示控制台窗口；右键托盘图标可选择“显示信息”
   （查看完整运行日志）或“退出”（结束整个程序）。
+- client 可选读取 exe 同目录的 `hotkeys.txt`，把其中的全局热键经 TCP 发到 server；
+  server 在本机注入对应键盘事件，让本机注册了这些热键的程序收到 `WM_HOTKEY`。
+- UDP 只承载音频；热键和剪贴板复用同一个 TCP 端口（不同帧类型）。
 - client 读取 **client.exe 同目录**的 `config.cfg`（`mute_mic` / `mute_speaker` /
   `ip_port`，以及可选的 `mute_sound` / `unmute_sound`），优先级为命令行 > config.cfg；
   文件不存在也不会创建。
@@ -117,7 +120,7 @@ VoiceMeeter 用户也可以工作：server 会自动匹配 `VoiceMeeter Input` /
 把 `192.168.1.10:40000` 告诉客户端。若客户端连不上，先放行 Windows 防火墙 UDP/TCP 入站：
 
 ```powershell
-# 管理员 PowerShell：放行 UDP 音频和 TCP 剪贴板（二者使用同一端口号）
+# 管理员 PowerShell：放行 UDP 音频和 TCP 剪贴板/远程热键（二者使用同一端口号）
 netsh advfirewall firewall add rule name="udp-duplex-audio server UDP" ^
   dir=in action=allow protocol=UDP localport=40000
 netsh advfirewall firewall add rule name="udp-duplex-audio server TCP" ^
@@ -148,7 +151,6 @@ client 启动后先握手（每 250 ms 发一次 HELLO，默认 5 秒超时）�
 ### client 配置文件 config.cfg
 
 client 会读取 **client.exe 同目录**的 `config.cfg`（只读；文件不存在也不会创建）：
-
 ```ini
 # 切换屏蔽麦克风发送：屏蔽后仍然发静音包，保持时间轴和连接
 mute_mic=F9
@@ -174,6 +176,29 @@ ip_port=192.168.1.31:41000
 
 对应的命令行参数：`--mute-mic <热键>`、`--mute-speaker <热键>`、`--server <地址>`、
 `--mute-sound <WAV>`、`--unmute-sound <WAV>`。
+
+### 远程热键 hotkeys.txt
+
+client 会读取 **client.exe 同目录**的 `hotkeys.txt`（只读；不存在也不会创建）。
+文件每行一个热键，空行和 `#` 注释行忽略，例如：
+
+```text
+# 这些热键会在 client 本机注册
+Ctrl+Alt+P
+Ctrl+P
+```
+
+- client 注册这些全局热键；按下后通过 **TCP** 把热键文本发给 server；
+- server 使用 `SendInput` 在本机注入对应键盘事件，让 server 上注册了该热键的程序收到
+  `WM_HOTKEY`；
+- 热键和剪贴板复用同一个 TCP 端口，但使用独立的 `HKEY` 帧；UDP 仍然只传音频；
+- 热键文件由用户手动创建，client 不会写或修改它；
+- 同一台机器同时运行 client/server 时，client 会短暂抑制刚发送的热键，避免 server
+  注入后再次触发 client 形成回环。
+
+注意：`SendInput` 产生的是真实键盘输入，也会作用于 server 当前焦点窗口；不要配置
+会执行危险操作的热键。没有身份认证，只建议在可信局域网使用。以管理员权限运行的
+程序可能受 UIPI 限制而收不到注入；安全桌面组合（如 Ctrl+Alt+Del）也无法注入。
 
 ### 麦克风提示音
 
@@ -219,7 +244,7 @@ server：
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `--port <端口>` | 40000 | UDP 音频 / TCP 剪贴板监听端口 |
+| `--port <端口>` | 40000 | UDP 音频 / TCP 剪贴板与远程热键监听端口 |
 | `--output <子串>` | 自动找虚拟声卡 | 虚拟麦克风对应的播放设备；`default` 表示系统默认播放设备 |
 | `--loopback <子串>` | 系统默认播放设备（自动跟随） | 采集哪个播放设备的系统声音；不指定时跟随 Windows 默认播放设备，切换后约 1 秒自动重建采集；指定名称后固定 |
 | `--buffer-ms <毫秒>` | 60 | 客户端麦克风的抖动缓冲，20..500 |
@@ -262,8 +287,8 @@ client：
 
 client 的代码路径中没有任何写文件操作：
 
-- 只**读取** client.exe 同目录的 `config.cfg` 和提示音 WAV；文件不存在时直接使用
-  命令行/默认值，**不会创建** `config.cfg`，也不会创建日志、缓存或录音文件；
+- 只**读取** client.exe 同目录的 `config.cfg`、`hotkeys.txt` 和提示音 WAV；文件不存在时
+  直接使用默认值或跳过，**不会创建**这些文件，也不会创建日志、缓存或录音文件；
 - 剪贴板内容只在内存和 TCP 中处理，不在 client 落盘；
 - 运行日志保存在内存（最多 5000 行），只在托盘的“显示信息”窗口查看，不写日志文件；
 - 不写录音文件、不写缓存；
@@ -293,6 +318,11 @@ client 的代码路径中没有任何写文件操作：
 
 AUDIO 在头后追加 4 字节：`frames: u16` + 保留 `u16`，之后是 `frames * 2` 个
 交错立体声 i16 采样。正常每包 240 帧 → 960 字节 PCM → 整包 988 字节。
+
+TCP 控制通道（与 UDP 同端口）用 magic 区分两种帧：
+
+- `CLIP`：剪贴板帧（24 字节头 + 文字/图像）；
+- `HKEY`：远程热键帧（16 字节头：magic、版本、保留、session、文本长度 + UTF-8 热键文本）。
 
 - HELLO：client → server，`session` 为本次客户端会话号；每 250 ms 重发直到收到 ACCEPT，
   之后每 2 秒发一次心跳。
@@ -396,6 +426,7 @@ src/
   clipboard.rs  剪贴板监听、TCP 同步、DIB/文字帧
   config.rs     只读 config.cfg 解析
   hotkey.rs     全局热键注册与消息循环
+  hotkey_net.rs 远程热键 TCP 帧
   logging.rs    内存日志（client 无控制台）
   tray.rs       系统托盘、右键菜单、信息窗口
   prompt.rs     麦克风提示音（WAV/TS3/内置）

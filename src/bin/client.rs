@@ -11,10 +11,10 @@
 use std::fmt::Write as _;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use udp_duplex_audio::audio::PcmRing;
 use udp_duplex_audio::clipboard;
@@ -24,6 +24,7 @@ use udp_duplex_audio::device::{
     peak_dbfs_text, resolve_device, spawn_capture, spawn_render,
 };
 use udp_duplex_audio::hotkey::{self, Hotkey};
+use udp_duplex_audio::hotkey_net;
 use udp_duplex_audio::jitter::JitterBuffer;
 use udp_duplex_audio::net;
 use udp_duplex_audio::prompt::{self, PromptKind};
@@ -157,6 +158,7 @@ fn run() -> Result<(), String> {
         loaded_prompts.unmute_source
     );
     let prompt_player = Arc::new(Mutex::new(loaded_prompts.player));
+    let remote_hotkeys = load_remote_hotkeys();
 
     init_com()?;
     let input_name = match args.input.as_deref() {
@@ -205,6 +207,22 @@ fn run() -> Result<(), String> {
     log!("开始双向传输：麦克风 → 服务器；服务器系统声音 → 本机播放");
     clipboard::spawn_client(server, session);
     tray::spawn()?;
+    if !remote_hotkeys.is_empty() {
+        let (hotkey_tx, hotkey_rx) = mpsc::channel::<Hotkey>();
+        // server 注入的热键会再次触发 client 本机的同名热键；同一台机器运行时
+        // 用一个短暂抑制窗口避免 TCP/注入回环。
+        let suppress_until = Arc::new(AtomicU64::new(0));
+        let suppress_for_callback = suppress_until.clone();
+        hotkey::spawn_custom(remote_hotkeys, move |key| {
+            let now = now_millis();
+            if now < suppress_for_callback.load(Ordering::Relaxed) {
+                return;
+            }
+            suppress_for_callback.store(now + 500, Ordering::Relaxed);
+            let _ = hotkey_tx.send(key);
+        });
+        spawn_remote_hotkey_sender(server, session, hotkey_rx);
+    }
 
     // 麦克风采集 -> 上行环形缓冲 -> 发送线程
     let prompt_for_hotkey = prompt_player.clone();
@@ -450,6 +468,88 @@ fn spawn_uplink_sender(
         });
 }
 
+fn load_remote_hotkeys() -> Vec<Hotkey> {
+    let path = match std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("hotkeys.txt")))
+    {
+        Some(path) => path,
+        None => {
+            logerr!("无法定位 client.exe 目录，跳过 hotkeys.txt");
+            return Vec::new();
+        }
+    };
+
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            log!("未找到 {}（只读；不存在也不会创建）", path.display());
+            return Vec::new();
+        }
+        Err(err) => {
+            logerr!("读取 {} 失败：{err}", path.display());
+            return Vec::new();
+        }
+    };
+
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut hotkeys = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match hotkey::parse(line) {
+            Ok(key) => {
+                if hotkeys.contains(&key) {
+                    log!("hotkeys.txt 第 {} 行重复，忽略：{}", index + 1, key.display);
+                } else {
+                    hotkeys.push(key);
+                }
+            }
+            Err(err) => logerr!(
+                "hotkeys.txt 第 {} 行无效（{}）：{err}",
+                index + 1,
+                line
+            ),
+        }
+    }
+    if hotkeys.is_empty() {
+        log!("{} 中没有有效热键", path.display());
+    } else {
+        log!(
+            "已从 {} 加载 {} 个远程热键",
+            path.display(),
+            hotkeys.len()
+        );
+    }
+    hotkeys
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn spawn_remote_hotkey_sender(
+    server: SocketAddr,
+    session: u32,
+    rx: mpsc::Receiver<Hotkey>,
+) {
+    let _ = thread::Builder::new()
+        .name("remote-hotkey-send".to_string())
+        .spawn(move || {
+            for key in rx {
+                match hotkey_net::send(server, session, &key.display) {
+                    Ok(()) => log!("远程热键已发送：{}", key.display),
+                    Err(err) => logerr!("发送远程热键“{}”失败：{err}", key.display),
+                }
+            }
+        });
+}
+
 fn print_stats(
     jitter: &Arc<Mutex<JitterBuffer>>,
     since_server: Duration,
@@ -649,9 +749,11 @@ fn help_text() -> String {
 
 说明：
   客户端以系统托盘方式运行，不显示控制台窗口。托盘图标右键可“显示信息”或“退出”。
-  客户端不写任何文件（不保存、不缓存、不创建配置），只读取 config.cfg、提示音 WAV
-  和网络/音频设备。提示音只在本地播放，不受扬声器屏蔽影响，也不会发送到服务器。
+  客户端不写任何文件（不保存、不缓存、不创建配置），只读取 config.cfg、hotkeys.txt、
+  提示音 WAV 和网络/音频设备。提示音只在本地播放，不受扬声器屏蔽影响，也不会发送到服务器。
   剪贴板同步：自动把本机复制的文字/图像发送到服务器（事件驱动，仅 client → server）。
+  远程热键：exe 同目录可选 hotkeys.txt（只读，不存在不会创建），每行一个热键，
+  例如 Ctrl+Alt+P。client 注册后按键经 TCP 发给 server 注入本机全局热键。
 
 示例：
   client --server 192.168.1.10:40000

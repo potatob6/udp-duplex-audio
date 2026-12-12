@@ -13,6 +13,7 @@ pub mod clipboard;
 pub mod config;
 pub mod device;
 pub mod hotkey;
+pub mod hotkey_net;
 pub mod jitter;
 pub mod logging;
 pub mod net;
