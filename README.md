@@ -37,7 +37,8 @@ Windows 上的**双向 UDP 音频传输**小工具，两端都只传**未压缩 
 - 屏蔽/恢复麦克风时可播放本地提示音：自动使用本机 TeamSpeak 3 女声
   `sound_muted.wav` / `sound_resumed.wav`（只读，不随本项目分发），找不到时使用内置提示音。
 - client 剪贴板同步：用 Windows `AddClipboardFormatListener` 事件驱动监听（不轮询比较），
-  把文字和图像剪贴板内容通过 TCP 同步到 server 的剪贴板。
+  把文字和图像剪贴板内容通过 TCP 同步到 server 的剪贴板；server 同时把新内容留档到
+  `%LOCALAPPDATA%\udp-duplex-audio`（文字 `text-{时间戳}.txt`，图像 `image-{时间戳}.png`）。
 - client 以**系统托盘**方式运行：不显示控制台窗口；右键托盘图标可选择“显示信息”
   （查看完整运行日志）或“退出”（结束整个程序）。
 - client 可选读取 exe 同目录的 `hotkeys.txt`，把其中的全局热键经 TCP 发到 server；
@@ -231,9 +232,16 @@ client 会把本机剪贴板内容同步到 server（单向 client → server）
   只禁用剪贴板，音频照常工作。
 - 启动时同步一次当前剪贴板，之后只同步变化；同一台机器同时运行 client/server 时，
   client 用“上次发送内容”去重，避免 server 写剪贴板又触发 client 的无限回环。
+- server 留档：每收到一帧新剪贴板内容，会在 `%LOCALAPPDATA%\udp-duplex-audio` 下保存：
+  - 文字：`text-{时间戳}.txt`，UTF-8；
+  - 图像：`image-{时间戳}.png`（CF_DIB / CF_DIBV5 解码后保存为 PNG）；
+  - 时间戳使用本地时间，格式 `YYYYMMDD-HHMMSS-mmm`，同毫秒重名时追加 `-1`、`-2`；
+  - 目录不存在会自动创建；文字和图像同时存在时各保存一份；
+  - 保存失败只记录错误，不影响剪贴板写入和音频传输。
 - 限制：文字最大 8 MB，图像最大 64 MB；只支持 Windows 标准文字/DIB 图像格式，
   纯 `CF_BITMAP` 或文件拖放（`CF_HDROP`）不处理。
-- 安全：没有认证，仅 session 校验，且剪贴板内容不加密；建议只在可信局域网使用，
+- 安全：没有认证，仅 session 校验，且剪贴板内容不加密；server 留档文件也包含完整的
+  剪贴板内容，请自行清理 `%LOCALAPPDATA%\udp-duplex-audio`，建议只在可信局域网使用，
   复制密码等敏感内容时请先停止 client。
 
 在 client 复制文字或图片，到 server 上直接 Ctrl+V 即可。
@@ -289,7 +297,8 @@ client 的代码路径中没有任何写文件操作：
 
 - 只**读取** client.exe 同目录的 `config.cfg`、`hotkeys.txt` 和提示音 WAV；文件不存在时
   直接使用默认值或跳过，**不会创建**这些文件，也不会创建日志、缓存或录音文件；
-- 剪贴板内容只在内存和 TCP 中处理，不在 client 落盘；
+- 剪贴板内容只在内存和 TCP 中处理，不在 client 落盘；server 会按上文在
+  `%LOCALAPPDATA%\udp-duplex-audio` 留档；
 - 运行日志保存在内存（最多 5000 行），只在托盘的“显示信息”窗口查看，不写日志文件；
 - 不写录音文件、不写缓存；
 - 所有音频/抖动/会话状态都在内存里。
@@ -428,6 +437,7 @@ src/
   hotkey.rs     全局热键注册与消息循环
   hotkey_net.rs 远程热键 TCP 帧
   logging.rs    内存日志（client 无控制台）
+  server_store.rs server 剪贴板留档（文字/PNG，仅 server 编译）
   tray.rs       系统托盘、右键菜单、信息窗口
   prompt.rs     麦克风提示音（WAV/TS3/内置）
   device.rs     WASAPI 枚举、采集/播放线程

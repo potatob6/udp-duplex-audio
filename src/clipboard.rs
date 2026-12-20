@@ -202,8 +202,11 @@ fn handle_any_connection(
 }
 
 /// 启动 server 端剪贴板写入线程。只在这个线程写剪贴板，
-/// 保证剪贴板所有者线程长期存活。
-pub fn spawn_writer() -> mpsc::SyncSender<ClipboardContent> {
+/// 保证剪贴板所有者线程长期存活。`on_received` 用于 server 额外保存备份文件。
+pub fn spawn_writer<F>(on_received: F) -> mpsc::SyncSender<ClipboardContent>
+where
+    F: Fn(&ClipboardContent) -> Result<(), String> + Send + 'static,
+{
     let (tx, rx) = mpsc::sync_channel::<ClipboardContent>(2);
     let _ = thread::Builder::new()
         .name("clipboard-writer".to_string())
@@ -213,6 +216,9 @@ pub fn spawn_writer() -> mpsc::SyncSender<ClipboardContent> {
                 match set_clipboard(&content) {
                     Ok(()) => log!("服务器剪贴板已更新：{summary}"),
                     Err(err) => logerr!("写入服务器剪贴板失败（{summary}）：{err}"),
+                }
+                if let Err(err) = on_received(&content) {
+                    logerr!("保存剪贴板备份失败（{summary}）：{err}");
                 }
             }
         });

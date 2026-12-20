@@ -7,6 +7,9 @@
 //!
 //! 同一时刻只服务一个客户端；新的 HELLO 会切换到新客户端。
 
+#[path = "../server_store.rs"]
+mod server_store;
+
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -105,7 +108,7 @@ fn run() -> Result<(), String> {
     let clipboard_session: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
     match TcpListener::bind(("0.0.0.0", args.port)) {
         Ok(listener) => {
-            let writer = clipboard::spawn_writer();
+            let writer = clipboard::spawn_writer(server_store::save_clipboard_files);
             let (hotkey_tx, hotkey_rx) = mpsc::channel::<String>();
             clipboard::spawn_tcp_server(
                 listener,
@@ -491,6 +494,7 @@ fn print_help() {
 
 剪贴板：
   自动接收 client 复制的文字/图像并写入本机剪贴板；
+  同时在 %LOCALAPPDATA%\udp-duplex-audio 保存 text-<时间戳>.txt 和 image-<时间戳>.png；
   使用 TCP 端口（与 UDP 音频相同，默认 {DEFAULT_PORT}），防火墙需同时放行 UDP/TCP。
 
 远程热键：
