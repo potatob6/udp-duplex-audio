@@ -34,12 +34,23 @@ use udp_duplex_audio::{log, logerr};
 const DEFAULT_PORT: u16 = 40_000;
 const DEFAULT_BUFFER_MS: u32 = 60;
 const PACKET_INTERVAL: Duration = Duration::from_millis(10);
-/// 每个发送周期连续发 2 个 5 ms 包，减少定时唤醒次数，同时保持 200 包/秒。
+/// 默认每个发送周期连续发 2 个 5 ms 包，减少定时唤醒次数，同时保持 200 包/秒。
 const PACKETS_PER_WAKE: usize = 2;
+/// 低 CPU 模式：每 20 ms 连续发 4 个 5 ms 包。
+const LOW_CPU_PACKET_INTERVAL: Duration = Duration::from_millis(20);
+const LOW_CPU_PACKETS_PER_WAKE: usize = 4;
 /// 下行（系统声音）允许的最大积压：0.5 秒。
 const MAX_DOWNLINK_BACKLOG: usize = SAMPLE_RATE as usize * CHANNELS as usize / 2;
 /// 超过积压时只保留 0.2 秒，控制延迟。
 const KEEP_DOWNLINK: usize = SAMPLE_RATE as usize * CHANNELS as usize / 5;
+
+fn pacing(low_cpu: bool) -> (Duration, usize) {
+    if low_cpu {
+        (LOW_CPU_PACKET_INTERVAL, LOW_CPU_PACKETS_PER_WAKE)
+    } else {
+        (PACKET_INTERVAL, PACKETS_PER_WAKE)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Remote {
@@ -152,7 +163,12 @@ fn run() -> Result<(), String> {
 
     let remote = Arc::new(Mutex::new(None));
     if let Ok(send_sock) = sock.try_clone() {
-        spawn_downlink_sender(send_sock, downlink_ring.clone(), remote.clone());
+        spawn_downlink_sender(
+            send_sock,
+            downlink_ring.clone(),
+            remote.clone(),
+            args.low_cpu,
+        );
     } else {
         logerr!("无法克隆 UDP socket，系统声音将无法发送");
     }
@@ -261,7 +277,9 @@ fn spawn_downlink_sender(
     sock: std::net::UdpSocket,
     ring: Arc<Mutex<PcmRing>>,
     remote: Arc<Mutex<Option<Remote>>>,
+    low_cpu: bool,
 ) {
+    let (packet_interval, packets_per_wake) = pacing(low_cpu);
     let _ = thread::Builder::new()
         .name("udp-audio-downlink".to_string())
         .spawn(move || {
@@ -270,7 +288,7 @@ fn spawn_downlink_sender(
             let mut current: Option<Remote> = None;
             let mut pcm: Vec<i16> = Vec::with_capacity(SAMPLES_PER_PACKET);
             let mut packet: Vec<u8> = Vec::with_capacity(1200);
-            let mut next = Instant::now() + PACKET_INTERVAL;
+            let mut next = Instant::now() + packet_interval;
 
             loop {
                 let desired = *remote.lock().expect("客户端槽锁中毒");
@@ -281,12 +299,17 @@ fn spawn_downlink_sender(
                     ring.lock().expect("下行环形缓冲锁中毒").clear();
                     if let Some(r) = current {
                         log!(
-                            "开始发送系统声音到 {}（会话 {:08x}，每 10 ms 发 2 个 5 ms 包）",
+                            "开始发送系统声音到 {}（会话 {:08x}，{}）",
                             r.addr,
-                            r.session
+                            r.session,
+                            if low_cpu {
+                                "低 CPU 模式，每 20 ms 发 4 个 5 ms 包"
+                            } else {
+                                "每 10 ms 发 2 个 5 ms 包"
+                            }
                         );
                     }
-                    next = Instant::now() + PACKET_INTERVAL;
+                    next = Instant::now() + packet_interval;
                 }
 
                 if let Some(r) = current {
@@ -296,7 +319,7 @@ fn spawn_downlink_sender(
                             guard.trim_to(KEEP_DOWNLINK);
                         }
                     }
-                    for _ in 0..PACKETS_PER_WAKE {
+                    for _ in 0..packets_per_wake {
                         {
                             let mut guard = ring.lock().expect("下行环形缓冲锁中毒");
                             guard.take(SAMPLES_PER_PACKET, &mut pcm);
@@ -309,7 +332,7 @@ fn spawn_downlink_sender(
                     }
                 }
 
-                next += PACKET_INTERVAL;
+                next += packet_interval;
                 let now = Instant::now();
                 if next > now {
                     thread::sleep(next - now);
@@ -420,6 +443,7 @@ struct Args {
     loopback: Option<String>,
     buffer_ms: u32,
     stats: bool,
+    low_cpu: bool,
     list: bool,
     help: bool,
     version: bool,
@@ -432,6 +456,7 @@ fn parse_args() -> Result<Args, String> {
         loopback: None,
         buffer_ms: DEFAULT_BUFFER_MS,
         stats: false,
+        low_cpu: false,
         list: false,
         help: false,
         version: false,
@@ -461,6 +486,7 @@ fn parse_args() -> Result<Args, String> {
                 args.buffer_ms = parsed.clamp(20, 500);
             }
             "--stats" => args.stats = true,
+            "--low-cpu" => args.low_cpu = true,
             "--list-devices" | "--list" => args.list = true,
             "-h" | "--help" => args.help = true,
             "--version" | "-V" => args.version = true,
@@ -484,6 +510,7 @@ fn print_help() {
                          默认设备切换时自动重建采集。指定名称后固定使用该设备
   --buffer-ms <毫秒>     客户端麦克风的抖动缓冲，默认 {DEFAULT_BUFFER_MS}（20..500）
   --stats                每 5 秒打印一次收发统计
+  --low-cpu              低 CPU 模式：系统声音每 20 ms 批量发送 4 个 5 ms 包（默认关闭）
   --list-devices         列出所有活动音频设备后退出
   -h, --help             显示本帮助
   -V, --version          显示版本

@@ -40,9 +40,20 @@ const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_MUTE_MIC: &str = "F9";
 const DEFAULT_MUTE_SPEAKER: &str = "F10";
 const PACKET_INTERVAL: Duration = Duration::from_millis(10);
-/// 每个发送周期连续发 2 个 5 ms 包，减少定时唤醒次数，同时保持 200 包/秒。
+/// 默认每个发送周期连续发 2 个 5 ms 包，减少定时唤醒次数，同时保持 200 包/秒。
 const PACKETS_PER_WAKE: usize = 2;
+/// 低 CPU 模式：每 20 ms 连续发 4 个 5 ms 包，唤醒次数再减半。
+const LOW_CPU_PACKET_INTERVAL: Duration = Duration::from_millis(20);
+const LOW_CPU_PACKETS_PER_WAKE: usize = 4;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+
+fn pacing(low_cpu: bool) -> (Duration, usize) {
+    if low_cpu {
+        (LOW_CPU_PACKET_INTERVAL, LOW_CPU_PACKETS_PER_WAKE)
+    } else {
+        (PACKET_INTERVAL, PACKETS_PER_WAKE)
+    }
+}
 
 /// 上行麦克风环形缓冲允许的最大积压：0.5 秒。
 const MAX_UPLINK_BACKLOG: usize = SAMPLE_RATE as usize * CHANNELS as usize / 2;
@@ -217,6 +228,9 @@ fn run() -> Result<(), String> {
     )?;
     log!("握手成功（会话 {:08x}）", session);
     log!("开始双向传输：麦克风 → 服务器；服务器系统声音 → 本机播放");
+    if args.low_cpu {
+        log!("低 CPU 模式：上行每 20 ms 发送 4 个 5 ms 包");
+    }
     clipboard::spawn_client(server, session);
     tray::spawn()?;
     if let Some(screenshot_key) = screenshot_hotkey {
@@ -272,6 +286,7 @@ fn run() -> Result<(), String> {
         session,
         uplink_ring,
         hotkeys.mute_mic.clone(),
+        args.low_cpu,
     );
 
     // 下行抖动缓冲 -> 播放（静音时仍然消费缓冲，只是不输出声音）
@@ -450,7 +465,9 @@ fn spawn_uplink_sender(
     session: u32,
     ring: Arc<Mutex<PcmRing>>,
     mute_mic: Arc<AtomicBool>,
+    low_cpu: bool,
 ) {
+    let (packet_interval, packets_per_wake) = pacing(low_cpu);
     let _ = thread::Builder::new()
         .name("udp-audio-uplink".to_string())
         .spawn(move || {
@@ -459,7 +476,7 @@ fn spawn_uplink_sender(
             let mut frame_start: u64 = 0;
             let mut pcm: Vec<i16> = Vec::with_capacity(SAMPLES_PER_PACKET);
             let mut packet: Vec<u8> = Vec::with_capacity(1200);
-            let mut next = Instant::now() + PACKET_INTERVAL;
+            let mut next = Instant::now() + packet_interval;
             let mut last_hello = Instant::now();
             let mut last_error = String::new();
 
@@ -476,7 +493,7 @@ fn spawn_uplink_sender(
                     }
                 }
 
-                for _ in 0..PACKETS_PER_WAKE {
+                for _ in 0..packets_per_wake {
                     {
                         let mut guard = ring.lock().expect("上行环形缓冲锁中毒");
                         guard.take(SAMPLES_PER_PACKET, &mut pcm);
@@ -501,7 +518,7 @@ fn spawn_uplink_sender(
                     frame_start = frame_start.saturating_add(FRAMES_PER_PACKET as u64);
                 }
 
-                next += PACKET_INTERVAL;
+                next += packet_interval;
                 let now = Instant::now();
                 if next > now {
                     thread::sleep(next - now);
@@ -668,6 +685,7 @@ struct Args {
     max_buffer_ms: u32,
     connect_timeout_ms: u64,
     stats: bool,
+    low_cpu: bool,
     list: bool,
     help: bool,
     version: bool,
@@ -687,6 +705,7 @@ fn parse_args() -> Result<Args, String> {
         max_buffer_ms: 500,
         connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
         stats: false,
+        low_cpu: false,
         list: false,
         help: false,
         version: false,
@@ -744,6 +763,7 @@ fn parse_args() -> Result<Args, String> {
                     .clamp(500, 60_000);
             }
             "--stats" => args.stats = true,
+            "--low-cpu" => args.low_cpu = true,
             "--list-devices" | "--list" => args.list = true,
             "-h" | "--help" => args.help = true,
             "--version" | "-V" => args.version = true,
@@ -782,6 +802,7 @@ fn help_text() -> String {
   --max-buffer-ms <毫秒> 下行最大积压，默认 500（100..2000）
   --connect-timeout-ms <毫秒> 握手超时，默认 {DEFAULT_CONNECT_TIMEOUT_MS}
   --stats                每 5 秒记录一次统计（在托盘“显示信息”窗口查看）
+  --low-cpu              低 CPU 模式：每 20 ms 批量发送 4 个 5 ms 包（默认关闭）
   --list-devices         列出所有活动音频设备后退出
   -h, --help             显示本帮助
   -V, --version          显示版本
