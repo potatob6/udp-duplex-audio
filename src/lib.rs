@@ -19,6 +19,7 @@ pub mod logging;
 pub mod net;
 pub mod prompt;
 pub mod protocol;
+pub mod screenshot;
 pub mod tray;
 
 pub use protocol::{CHANNELS, FRAMES_PER_PACKET, SAMPLE_RATE};

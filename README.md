@@ -43,9 +43,11 @@ Windows 上的**双向 UDP 音频传输**小工具，两端都只传**未压缩 
   （查看完整运行日志）或“退出”（结束整个程序）。
 - client 可选读取 exe 同目录的 `hotkeys.txt`，把其中的全局热键经 TCP 发到 server；
   server 在运行它的机器上注入对应键盘事件，让注册了这些热键的程序收到 `WM_HOTKEY`。
+- client 可选配置截图热键（`config.cfg` 的 `screenshot`）：截取整个主屏幕并写入本机剪贴板，
+  同时播放独立的短提示音；截图只写入剪贴板，不写盘。
 - UDP 只承载音频；热键和剪贴板复用同一个 TCP 端口（不同帧类型）。
 - client 读取 **client.exe 同目录**的 `config.cfg`（`mute_mic` / `mute_speaker` /
-  `ip_port`，以及可选的 `mute_sound` / `unmute_sound`），优先级为命令行 > config.cfg；
+  `ip_port`，以及可选的 `mute_sound` / `unmute_sound` / `screenshot`），优先级为命令行 > config.cfg；
   文件不存在也不会创建。
 - 同一时刻只服务一个客户端；新的握手会切换到新客户端。
 - 没有加密、没有身份认证、没有 NAT 穿透；只建议在可信局域网使用，公网需自行
@@ -156,18 +158,35 @@ ip_port=192.168.1.10:40000
 # 可选：自定义麦克风屏蔽/恢复提示音（相对路径按 exe 所在目录解析）
 # mute_sound=sound_muted.wav
 # unmute_sound=sound_resumed.wav
+
+# 可选：主屏幕截图快捷键；不配置就不启用截图功能（没有默认值）
+# screenshot=Alt+X
 ```
 
 - 键名不区分大小写，空行和 `#` / `;` 注释行忽略；值两端可带引号。
 - 优先级：**显式命令行参数 > config.cfg > 默认值**。
-- 热键未在命令行和配置中出现时，默认 `F9` / `F10`。
+- 热键未在命令行和配置中出现时，默认 `F9` / `F10`；`screenshot` 没有默认值，未配置则不启用截图。
 - `ip_port` 没有默认值；命令行和配置都没有时，client 会报错并提示提供方式。
 - 热键支持 `F1`..`F24`、字母/数字、`Ctrl`/`Alt`/`Shift`/`Win` 组合，以及
   `Space`、`Tab`、`Enter`、`Esc`、方向键等常用键名，例如 `Ctrl+Alt+M`。
 - 热键是 Windows 全局热键；注册失败（被其它程序占用）只打印警告，不影响音频传输。
 
 对应的命令行参数：`--mute-mic <热键>`、`--mute-speaker <热键>`、`--server <地址>`、
-`--mute-sound <WAV>`、`--unmute-sound <WAV>`。
+`--mute-sound <WAV>`、`--unmute-sound <WAV>`、`--screenshot <热键>`。
+
+### 屏幕截图
+
+在 `config.cfg` 中配置（或通过 `--screenshot` 指定）：
+
+```ini
+screenshot=Alt+X
+```
+
+- 按下快捷键后，client 用 Windows GDI 截取**整个主屏幕**，并把图像写入本机剪贴板；
+- 截图没有默认快捷键；未配置 `screenshot` 时不会注册截图热键，日志会提示截图功能未启用；
+- 截图完成后播放一段独立的短提示音（单音 1320 Hz，80 ms，与静音/恢复提示音不同）；
+- 截图只写入剪贴板，随后由已有的剪贴板同步链路发送给 server；client 不写盘；
+- 截图使用主屏幕物理分辨率，高 DPI 下会切换线程 DPI 感知。
 
 ### 远程热键 hotkeys.txt
 
@@ -202,6 +221,8 @@ Ctrl+P
    兼容 `sound_muted.wav` / `sound_resumed.wav`、`mute.wav` / `unmute.wav`，
    以及 `default_female`、`default`、`default_speech` 声音包；
 4. 以上都没有时，使用程序内置的两段短提示音（降调=静音，升调=恢复）。
+
+截图成功写入剪贴板后会播放独立的单音提示音：1320 Hz、80 ms，与静音/恢复的两音提示音不同。
 
 提示音只支持 PCM/浮点 WAV（TS3 的 WAV 是 16-bit PCM，可直接使用）。提示音会和远端
 声音混在一起从同一个播放设备输出；提示音属于本地操作反馈，**即使屏蔽扬声器也会播放**。

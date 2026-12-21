@@ -23,6 +23,8 @@ pub struct FileConfig {
     pub ip_port: Option<String>,
     pub mute_sound: Option<String>,
     pub unmute_sound: Option<String>,
+    /// 可选截图热键；未配置时不注册截图功能。
+    pub screenshot: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -117,6 +119,13 @@ pub fn parse(text: &str) -> ParsedConfig {
                 line_no,
                 &mut parsed.warnings,
             ),
+            "screenshot" => set_once(
+                &mut parsed.config.screenshot,
+                value,
+                "screenshot",
+                line_no,
+                &mut parsed.warnings,
+            ),
             other => parsed
                 .warnings
                 .push(format!("第 {} 行未知配置项 {other}，已忽略", line_no + 1)),
@@ -153,7 +162,8 @@ mod tests {
              MUTE_SPEAKER = F10 \n\
              ip_port=192.168.1.31:41000\n\
              mute_sound=sound_muted.wav\n\
-             unmute_sound=sound_resumed.wav\n",
+             unmute_sound=sound_resumed.wav\n\
+             screenshot=Alt+X\n",
         );
         assert!(parsed.warnings.is_empty());
         assert_eq!(parsed.config.mute_mic.as_deref(), Some("F9"));
@@ -167,6 +177,7 @@ mod tests {
             parsed.config.unmute_sound.as_deref(),
             Some("sound_resumed.wav")
         );
+        assert_eq!(parsed.config.screenshot.as_deref(), Some("Alt+X"));
     }
 
     #[test]

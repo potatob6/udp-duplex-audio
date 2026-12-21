@@ -32,7 +32,7 @@ use udp_duplex_audio::protocol::{
     encode_audio, encode_control, new_session_id, parse, Packet, CHANNELS, FRAMES_PER_PACKET,
     KIND_HELLO, MAX_DATAGRAM, SAMPLES_PER_PACKET, SAMPLE_RATE,
 };
-use udp_duplex_audio::{log, logerr, logging, tray};
+use udp_duplex_audio::{log, logerr, logging, screenshot, tray};
 
 const DEFAULT_PORT: u16 = 40_000;
 const DEFAULT_BUFFER_MS: u32 = 80;
@@ -140,6 +140,18 @@ fn run() -> Result<(), String> {
         speaker_hotkey.display,
         speaker_source
     );
+    let screenshot_hotkey = resolve_optional_hotkey(
+        args.screenshot.as_deref(),
+        file_config.as_ref().and_then(|c| c.screenshot.as_deref()),
+        "screenshot",
+    )?;
+    if let Some(key) = &screenshot_hotkey {
+        log!("热键：屏幕截图 = {}", key.display);
+    } else {
+        log!(
+            "未配置 screenshot 快捷键，截图功能未启用（如需使用请在 config.cfg 添加 screenshot=Alt+X）"
+        );
+    }
 
     let mute_sound_path = resolve_sound_path(
         args.mute_sound.as_deref(),
@@ -207,6 +219,20 @@ fn run() -> Result<(), String> {
     log!("开始双向传输：麦克风 → 服务器；服务器系统声音 → 本机播放");
     clipboard::spawn_client(server, session);
     tray::spawn()?;
+    if let Some(screenshot_key) = screenshot_hotkey {
+        let prompt_for_screenshot = prompt_player.clone();
+        hotkey::spawn_custom(vec![screenshot_key], move |_| {
+            match screenshot::capture_to_clipboard() {
+                Ok((width, height)) => {
+                    log!("主屏幕截图已写入剪贴板：{width}x{height}");
+                    if let Ok(mut player) = prompt_for_screenshot.lock() {
+                        player.trigger(PromptKind::Screenshot);
+                    }
+                }
+                Err(err) => logerr!("主屏幕截图失败：{err}"),
+            }
+        });
+    }
     if !remote_hotkeys.is_empty() {
         let (hotkey_tx, hotkey_rx) = mpsc::channel::<Hotkey>();
         // server 注入的热键会再次触发 client 本机的同名热键；同一台机器运行时
@@ -342,6 +368,24 @@ fn resolve_hotkey(
     let hotkey = hotkey::parse(text)
         .map_err(|err| format!("{key} 热键无效（来源：{source}）：{err}"))?;
     Ok((hotkey, source))
+}
+
+/// 可选热键：没有配置时返回 `None`，不注册任何默认快捷键。
+fn resolve_optional_hotkey(
+    cli: Option<&str>,
+    file: Option<&str>,
+    key: &str,
+) -> Result<Option<Hotkey>, String> {
+    let (text, source) = if let Some(value) = cli {
+        (value, "命令行")
+    } else if let Some(value) = file {
+        (value, "config.cfg")
+    } else {
+        return Ok(None);
+    };
+    let hotkey = hotkey::parse(text)
+        .map_err(|err| format!("{key} 热键无效（来源：{source}）：{err}"))?;
+    Ok(Some(hotkey))
 }
 
 fn resolve_sound_path(cli: Option<&str>, file: Option<&str>) -> Option<PathBuf> {
@@ -619,6 +663,7 @@ struct Args {
     mute_speaker: Option<String>,
     mute_sound: Option<String>,
     unmute_sound: Option<String>,
+    screenshot: Option<String>,
     buffer_ms: u32,
     max_buffer_ms: u32,
     connect_timeout_ms: u64,
@@ -637,6 +682,7 @@ fn parse_args() -> Result<Args, String> {
         mute_speaker: None,
         mute_sound: None,
         unmute_sound: None,
+        screenshot: None,
         buffer_ms: DEFAULT_BUFFER_MS,
         max_buffer_ms: 500,
         connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
@@ -671,6 +717,10 @@ fn parse_args() -> Result<Args, String> {
             "--unmute-sound" => {
                 args.unmute_sound =
                     Some(it.next().ok_or("--unmute-sound 需要一个 WAV 文件路径")?);
+            }
+            "--screenshot" => {
+                args.screenshot =
+                    Some(it.next().ok_or("--screenshot 需要一个热键，例如 Alt+X")?);
             }
             "--buffer-ms" => {
                 let value = it.next().ok_or("--buffer-ms 需要一个毫秒数")?;
@@ -727,6 +777,7 @@ fn help_text() -> String {
   --mute-speaker <热键>  切换屏蔽扬声器播放（仍然接收音频流），默认 {DEFAULT_MUTE_SPEAKER}
   --mute-sound <WAV>     麦克风屏蔽提示音文件（默认自动找 TS3 女声，找不到用内置提示音）
   --unmute-sound <WAV>   麦克风恢复提示音文件（同上）
+  --screenshot <热键>    主屏幕截图快捷键，例如 Alt+X；未配置则不启用截图（无默认值）
   --buffer-ms <毫秒>     下行抖动缓冲，默认 {DEFAULT_BUFFER_MS}（20..500）
   --max-buffer-ms <毫秒> 下行最大积压，默认 500（100..2000）
   --connect-timeout-ms <毫秒> 握手超时，默认 {DEFAULT_CONNECT_TIMEOUT_MS}
@@ -743,15 +794,19 @@ fn help_text() -> String {
     # 可选：自定义提示音（相对路径按 exe 所在目录解析）
     # mute_sound=sound_muted.wav
     # unmute_sound=sound_resumed.wav
+    # 可选：主屏幕截图快捷键；不配置就没有截图功能
+    # screenshot=Alt+X
   优先级：显式命令行参数 > config.cfg。
-  热键未配置时默认 {DEFAULT_MUTE_MIC} / {DEFAULT_MUTE_SPEAKER}；ip_port 必须由
-  命令行 --server 或 config.cfg 提供，否则会报错提示。
+  热键未配置时默认 {DEFAULT_MUTE_MIC} / {DEFAULT_MUTE_SPEAKER}；screenshot 没有默认值；
+  ip_port 必须由命令行 --server 或 config.cfg 提供，否则会报错提示。
 
 说明：
   客户端以系统托盘方式运行，不显示控制台窗口。托盘图标右键可“显示信息”或“退出”。
   客户端不写任何文件（不保存、不缓存、不创建配置），只读取 config.cfg、hotkeys.txt、
   提示音 WAV 和网络/音频设备。提示音只在本地播放，不受扬声器屏蔽影响，也不会发送到服务器。
   剪贴板同步：自动把本机复制的文字/图像发送到服务器（事件驱动，仅 client → server）。
+  屏幕截图：配置 screenshot 热键后，按快捷键截取主屏幕并写入剪贴板，同时播放截图提示音；
+  截图只写入剪贴板，不写盘，随后由剪贴板同步发送给 server。
   远程热键：exe 同目录可选 hotkeys.txt（只读，不存在不会创建），每行一个热键，
   例如 Ctrl+Alt+P。client 注册后按键经 TCP 发给 server 注入本机全局热键。
 

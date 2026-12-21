@@ -336,7 +336,7 @@ where
         }
         .is_ok()
         {
-            log!("远程热键已注册：{}", key.display);
+            log!("额外热键已注册：{}", key.display);
             registered.push((id, key));
         } else {
             logerr!(

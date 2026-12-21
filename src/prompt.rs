@@ -22,11 +22,13 @@ const MAX_PROMPT_SECONDS: usize = 10;
 pub enum PromptKind {
     Mute,
     Unmute,
+    Screenshot,
 }
 
 pub struct PromptPlayer {
     mute: Vec<i16>,
     unmute: Vec<i16>,
+    screenshot: Vec<i16>,
     active: Option<PromptKind>,
     cursor: usize,
 }
@@ -36,6 +38,7 @@ impl PromptPlayer {
         Self {
             mute,
             unmute,
+            screenshot: built_in_screenshot(),
             active: None,
             cursor: 0,
         }
@@ -54,6 +57,7 @@ impl PromptPlayer {
         let len = match kind {
             PromptKind::Mute => self.mute.len(),
             PromptKind::Unmute => self.unmute.len(),
+            PromptKind::Screenshot => self.screenshot.len(),
         };
         if len == 0 || self.cursor >= len {
             self.active = None;
@@ -65,6 +69,7 @@ impl PromptPlayer {
             let sample = match kind {
                 PromptKind::Mute => self.mute[self.cursor + i],
                 PromptKind::Unmute => self.unmute[self.cursor + i],
+                PromptKind::Screenshot => self.screenshot[self.cursor + i],
             };
             out[i] = out[i].saturating_add(sample);
         }
@@ -358,6 +363,11 @@ fn built_in_unmute() -> Vec<i16> {
     tones(&[(660.0, 90), (880.0, 130)])
 }
 
+/// 截图提示音：单音、比静音/恢复提示音短，避免与两者重复。
+fn built_in_screenshot() -> Vec<i16> {
+    tones(&[(1320.0, 80)])
+}
+
 fn tones(notes: &[(f32, u32)]) -> Vec<i16> {
     let mut out = Vec::new();
     let mut phase = 0.0f32;
@@ -393,9 +403,14 @@ mod tests {
     fn built_in_prompts_are_nonempty_and_different() {
         let mute = built_in_mute();
         let unmute = built_in_unmute();
+        let screenshot = built_in_screenshot();
         assert!(!mute.is_empty());
         assert_eq!(mute.len(), unmute.len());
         assert_ne!(mute, unmute);
+        assert!(!screenshot.is_empty());
+        assert_ne!(mute, screenshot);
+        assert_ne!(unmute, screenshot);
+        assert!(screenshot.len() < mute.len());
         assert!(mute.iter().any(|s| *s != 0));
     }
 

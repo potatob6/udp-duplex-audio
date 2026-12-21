@@ -10,8 +10,10 @@
 //! 同一台机器上同时运行 client/server 时，server 写剪贴板会再次触发 client 的
 //! 事件；client 用“上次发送内容”做去重，避免无限回环。
 
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::{log, logerr};
 
 /// Windows 标准剪贴板格式。数值是 Win32 API 的固定常量。
-const CF_DIB: u32 = 8;
+pub(crate) const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_DIBV5: u32 = 17;
 
@@ -50,6 +52,9 @@ const VERSION: u8 = 1;
 const HEADER_LEN: usize = 24;
 const FLAG_TEXT: u16 = 1;
 const FLAG_IMAGE: u16 = 2;
+
+/// 下一次剪贴板事件即使内容与上次相同也强制发送（截图需要）。
+static FORCE_NEXT_SYNC: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardImage {
@@ -339,12 +344,25 @@ fn tcp_worker(server: SocketAddr, session: u32, latest: Arc<Latest>) {
 }
 
 /// 事件驱动的剪贴板监听线程：隐藏窗口 + `WM_CLIPBOARDUPDATE`。
+fn content_fingerprint(content: &ClipboardContent) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content.text.hash(&mut hasher);
+    if let Some(image) = &content.image {
+        image.format.hash(&mut hasher);
+        image.bytes.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn watcher_loop(latest: Arc<Latest>) {
-    let mut last: Option<ClipboardContent> = None;
+    // 只保存内容指纹用于去重，避免把整张剪贴板图片长期留在内存里。
+    let mut last: Option<u64> = None;
     let mut callback = move || match read_clipboard() {
         Ok(Some(content)) => {
-            if last.as_ref() != Some(&content) {
-                last = Some(content.clone());
+            let force = FORCE_NEXT_SYNC.swap(false, Ordering::SeqCst);
+            let fingerprint = content_fingerprint(&content);
+            if force || last != Some(fingerprint) {
+                last = Some(fingerprint);
                 latest.set(content);
             }
         }
@@ -545,6 +563,17 @@ fn set_clipboard(content: &ClipboardContent) -> Result<(), String> {
         let _ = CloseClipboard();
     }
     result
+}
+
+/// client 主动写入剪贴板图像（例如屏幕截图），并允许下一次同步强制发送，
+/// 这样连续两次相同的截图也能到达 server。
+pub fn set_clipboard_image(image: &ClipboardImage) -> Result<(), String> {
+    FORCE_NEXT_SYNC.store(true, Ordering::SeqCst);
+    let content = ClipboardContent {
+        text: None,
+        image: Some(image.clone()),
+    };
+    set_clipboard(&content)
 }
 
 fn set_clipboard_formats(content: &ClipboardContent) -> Result<(), String> {
