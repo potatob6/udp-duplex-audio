@@ -11,9 +11,9 @@ Windows 上的**双向 UDP 音频传输**小工具，两端都只传**未压缩 
                                                     CABLE Output 可被其他软件当麦克风
 ```
 
-- **server**：把本机系统声音（WASAPI loopback）发给客户端播放；同时接收客户端的
+- **server**：把运行 server 的机器上的系统声音（WASAPI loopback）发给客户端播放；同时接收客户端的
   麦克风，写入虚拟声卡的播放端（默认自动找 VB-Cable 的 “CABLE Input”）。
-- **client**：采集本机麦克风发给 server；接收 server 的系统声音并播放。
+- **client**：采集客户端所在机器的麦克风发给 server；接收 server 的系统声音并播放。
 - **client 不写磁盘**：不保存、不缓存、不创建文件；只读取 exe 同目录的
   `config.cfg` 和可选提示音 WAV（不存在也不创建），所有运行状态只在内存和网络中。
 
@@ -34,7 +34,7 @@ Windows 上的**双向 UDP 音频传输**小工具，两端都只传**未压缩 
   为 16/24/32-bit 整数或 32-bit 浮点时都会转换。**这不属于压缩**。
 - client 支持全局热键：默认 `F9` 屏蔽麦克风发送（继续发送静音包），`F10` 屏蔽扬声器
   播放（仍然接收音频流）；可用 `config.cfg` 或命令行改写。
-- 屏蔽/恢复麦克风时可播放本地提示音：自动使用本机 TeamSpeak 3 女声
+- 屏蔽/恢复麦克风时可播放本地提示音：自动使用系统已安装的 TeamSpeak 3 女声
   `sound_muted.wav` / `sound_resumed.wav`（只读，不随本项目分发），找不到时使用内置提示音。
 - client 剪贴板同步：用 Windows `AddClipboardFormatListener` 事件驱动监听（不轮询比较），
   把文字和图像剪贴板内容通过 TCP 同步到 server 的剪贴板；server 同时把新内容留档到
@@ -42,7 +42,7 @@ Windows 上的**双向 UDP 音频传输**小工具，两端都只传**未压缩 
 - client 以**系统托盘**方式运行：不显示控制台窗口；右键托盘图标可选择“显示信息”
   （查看完整运行日志）或“退出”（结束整个程序）。
 - client 可选读取 exe 同目录的 `hotkeys.txt`，把其中的全局热键经 TCP 发到 server；
-  server 在本机注入对应键盘事件，让本机注册了这些热键的程序收到 `WM_HOTKEY`。
+  server 在运行它的机器上注入对应键盘事件，让注册了这些热键的程序收到 `WM_HOTKEY`。
 - UDP 只承载音频；热键和剪贴板复用同一个 TCP 端口（不同帧类型）。
 - client 读取 **client.exe 同目录**的 `config.cfg`（`mute_mic` / `mute_speaker` /
   `ip_port`，以及可选的 `mute_sound` / `unmute_sound`），优先级为命令行 > config.cfg；
@@ -64,16 +64,7 @@ cargo build --release
 #   target\release\client.exe
 ```
 
-没有 MSVC 链接器的机器可以用 GNU target（本工作区已装好 MinGW-w64）：
-
-```powershell
-cargo build --release --target x86_64-pc-windows-gnu
-# 产物：
-#   target\x86_64-pc-windows-gnu\release\server.exe
-#   target\x86_64-pc-windows-gnu\release\client.exe
-```
-
-依赖只有 `wasapi`（及其 Windows 绑定），没有音频编解码库。
+依赖：`wasapi`（WASAPI 绑定）、`windows`（Win32 API）和 `image`（PNG/BMP 编解码）。
 
 ## 安装虚拟声卡
 
@@ -112,7 +103,7 @@ VoiceMeeter 用户也可以工作：server 会自动匹配 `VoiceMeeter Input` /
 .\server.exe --output default
 ```
 
-启动后会打印本机可连接的 IP，例如：
+启动后会打印 server 可连接的 IP，例如：
 
 ```text
 监听 UDP 0.0.0.0:40000；客户端可连接 192.168.1.10:40000
@@ -160,7 +151,7 @@ mute_mic=F9
 mute_speaker=F10
 
 # 服务器地址（端口默认 40000）
-ip_port=192.168.1.31:41000
+ip_port=192.168.1.10:40000
 
 # 可选：自定义麦克风屏蔽/恢复提示音（相对路径按 exe 所在目录解析）
 # mute_sound=sound_muted.wav
@@ -184,13 +175,13 @@ client 会读取 **client.exe 同目录**的 `hotkeys.txt`（只读；不存在�
 文件每行一个热键，空行和 `#` 注释行忽略，例如：
 
 ```text
-# 这些热键会在 client 本机注册
+# 这些热键会在 client 端注册
 Ctrl+Alt+P
 Ctrl+P
 ```
 
 - client 注册这些全局热键；按下后通过 **TCP** 把热键文本发给 server；
-- server 使用 `SendInput` 在本机注入对应键盘事件，让 server 上注册了该热键的程序收到
+- server 使用 `SendInput` 在运行它的机器上注入对应键盘事件，让 server 上注册了该热键的程序收到
   `WM_HOTKEY`；
 - 热键和剪贴板复用同一个 TCP 端口，但使用独立的 `HKEY` 帧；UDP 仍然只传音频；
 - 热键文件由用户手动创建，client 不会写或修改它；
@@ -203,24 +194,23 @@ Ctrl+P
 
 ### 麦克风提示音
 
-按 F9 屏蔽/恢复麦克风时，client 会在**本机播放**一段提示音（不会发送到服务器）：
+按 F9 屏蔽/恢复麦克风时，client 会在**客户端本地播放**一段提示音（不会发送到服务器）：
 
 1. 命令行 `--mute-sound` / `--unmute-sound` 指定的 WAV；
 2. `config.cfg` 的 `mute_sound` / `unmute_sound`；
-3. 本机 TeamSpeak 3 女声包（只读使用，不随本项目分发）：
-   - `C:\Program Files\TeamSpeak 3 Client\sound\default_female\sound_muted.wav`
-   - `...\sound_resumed.wav`
-   - 也兼容 `default` / `default_speech` 包，以及 `%APPDATA%\TS3Client\sound`；
+3. 自动探测系统已安装的 TeamSpeak 3 女声包（只读使用，不随本项目分发）：
+   兼容 `sound_muted.wav` / `sound_resumed.wav`、`mute.wav` / `unmute.wav`，
+   以及 `default_female`、`default`、`default_speech` 声音包；
 4. 以上都没有时，使用程序内置的两段短提示音（降调=静音，升调=恢复）。
 
 提示音只支持 PCM/浮点 WAV（TS3 的 WAV 是 16-bit PCM，可直接使用）。提示音会和远端
 声音混在一起从同一个播放设备输出；提示音属于本地操作反馈，**即使屏蔽扬声器也会播放**。
-TS3 的音频文件版权归 TeamSpeak Systems，本项目**不打包、不复制**它们，只在本机已安装
+TS3 的音频文件版权归 TeamSpeak Systems，本项目**不打包、不复制**它们，只在系统已安装
 TS3 时读取；你也可以把两个 WAV 放到 client.exe 同目录，或通过参数指定路径。
 
 ### 剪贴板同步
 
-client 会把本机剪贴板内容同步到 server（单向 client → server）：
+client 会把客户端剪贴板内容同步到 server（单向 client → server）：
 
 - 监听方式：创建隐藏窗口并调用 `AddClipboardFormatListener`，在
   `WM_CLIPBOARDUPDATE` 事件里读取当前剪贴板；**由系统事件驱动，不轮询、不做定时比较**。
@@ -362,7 +352,7 @@ TCP 控制通道（与 UDP 同端口）用 magic 区分两种帧：
 cargo test
 ```
 
-包含：
+测试覆盖：
 
 - 协议编解码、损坏包拒绝、MTU 上限；
 - 抖动缓冲：预缓冲、乱序、重复、丢包补静音、迟到丢弃、积压裁剪、重置；
@@ -371,18 +361,10 @@ cargo test
 - 提示音：PCM/浮点 WAV 解码、44.1k→48k 重采样、提示音混音与结束；
 - 热键解析：功能键、修饰键组合、非法格式拒绝；
 - 剪贴板帧：文字+图像编解码、损坏/空帧拒绝、大小限制；
-- 真实本机 UDP 环回：握手 + 50 包音频 → 解析 → 抖动缓冲 → 帧序逐帧校验；
+- UDP 环回集成测试：握手 + 50 包音频 → 解析 → 抖动缓冲 → 帧序逐帧校验；
 - `client_no_disk`：静态检查 client 只读取配置，不含任何写文件/创建目录 API。
 
-另外已用真实 WASAPI 设备做过联调：48 kHz/32-bit 浮点系统回环在播放 440 Hz 测试音时
-统计到约 -21 dBFS；44.1 kHz 麦克风经重采样后上行，双向各 200 包/秒、抖动缓冲 60/80 ms
-下 20 秒内无丢包、无迟到；并验证了 server 重启后客户端能自动重建下行缓冲、恢复播放。
-虚拟麦克风链路用 `CABLE Output` 采集电平验证：屏蔽麦克风后电平变为静音，恢复后重新出现。
-麦克风提示音也通过客户端播放设备的回环采集验证：屏蔽/恢复时各出现一次约 -14 dBFS 的提示音；
-另有单元测试覆盖“屏蔽扬声器时远端音频清零、但麦克风提示音仍然混入输出”。
-剪贴板同步已在同一台机器上实测：client 复制文字/64×48 图像后，server 剪贴板得到相同内容，
-且没有出现写回环。托盘窗口与菜单命令逻辑也验证：隐藏托盘窗口创建成功，“显示信息”能读出完整日志，
-“退出”命令能结束整个 client 进程。
+涉及真实音频设备、系统托盘和剪贴板的功能建议在 Windows 桌面环境手动验证。
 
 ## 常见问题
 
@@ -445,6 +427,6 @@ src/
   bin/server.rs server 主程序
   bin/client.rs client 主程序
 tests/
-  udp_roundtrip.rs    本机 UDP 端到端
+  udp_roundtrip.rs    UDP 端到端
   client_no_disk.rs   client 零写盘静态检查
 ```
