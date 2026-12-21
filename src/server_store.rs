@@ -1,7 +1,7 @@
 //! server 端剪贴板留档。
 //!
 //! 只被 server 二进制编译，不属于 client；收到的文字/图像会保存到
-//! `%LOCALAPPDATA%\udp-duplex-audio`，图像转换为 PNG。
+//! `%USERPROFILE%\Documents\udp-duplex-audio`，图像转换为 PNG。
 
 use std::fs;
 use std::io::Cursor;
@@ -56,9 +56,11 @@ pub fn save_clipboard_files(content: &ClipboardContent) -> Result<(), String> {
 }
 
 fn store_dir() -> Result<PathBuf, String> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| "环境变量 LOCALAPPDATA 不存在".to_string())?;
-    let dir = PathBuf::from(base).join("udp-duplex-audio");
+    let base = std::env::var_os("USERPROFILE")
+        .ok_or_else(|| "环境变量 USERPROFILE 不存在".to_string())?;
+    let dir = PathBuf::from(base)
+        .join("Documents")
+        .join("udp-duplex-audio");
     fs::create_dir_all(&dir)
         .map_err(|e| format!("创建目录 {} 失败：{e}", dir.display()))?;
     Ok(dir)

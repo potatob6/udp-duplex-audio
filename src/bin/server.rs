@@ -494,7 +494,7 @@ fn print_help() {
 
 剪贴板：
   自动接收 client 复制的文字/图像并写入本机剪贴板；
-  同时在 %LOCALAPPDATA%\udp-duplex-audio 保存 text-<时间戳>.txt 和 image-<时间戳>.png；
+  同时在 %USERPROFILE%\Documents\udp-duplex-audio 保存 text-<时间戳>.txt 和 image-<时间戳>.png；
   使用 TCP 端口（与 UDP 音频相同，默认 {DEFAULT_PORT}），防火墙需同时放行 UDP/TCP。
 
 远程热键：
